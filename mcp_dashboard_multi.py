@@ -462,6 +462,7 @@ class NSLookupMonitor(DatabaseMonitor):
                 unique_ips = list(set([addr[4][0] for addr in ip_addresses]))
                 metrics['ip_addresses'] = sorted(unique_ips)
                 metrics['dns_status'] = 'SUCCESS'
+                metrics['status'] = 'SUCCESS'  # Set status early for clarity
             except socket.gaierror as e:
                 metrics['status'] = 'ERROR'
                 metrics['dns_status'] = 'ERROR'
@@ -482,6 +483,8 @@ class NSLookupMonitor(DatabaseMonitor):
                     metrics['nslookup_output'] = result.stdout
                     
                     # Parse nslookup output for additional details
+                    # Filter out loopback addresses (::1, 127.0.0.1) and comment lines (starting with #)
+                    # as they are not useful for monitoring external services
                     if result.returncode == 0:
                         lines = result.stdout.split('\n')
                         for line in lines:
@@ -490,7 +493,7 @@ class NSLookupMonitor(DatabaseMonitor):
                                 parts = line.split(':')
                                 if len(parts) > 1:
                                     ip = parts[1].strip()
-                                    # Filter out IPv6 loopback and ensure valid IP
+                                    # Filter out IPv6 loopback, IPv4 loopback, and comment lines
                                     if ip and ip not in ['::1', '127.0.0.1'] and not ip.startswith('#'):
                                         if ip not in metrics['ip_addresses']:
                                             metrics['ip_addresses'].append(ip)
@@ -524,8 +527,6 @@ class NSLookupMonitor(DatabaseMonitor):
             if metrics['resolution_time_ms'] > threshold_ms:
                 metrics['slow_resolution'] = True
                 logging.warning(f"NSLookup {self.name}: Slow DNS resolution ({metrics['resolution_time_ms']}ms)")
-            
-            metrics['status'] = 'SUCCESS'
             
         except Exception as e:
             metrics['status'] = 'ERROR'
