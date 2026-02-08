@@ -1,0 +1,117 @@
+# Example NSLookup Monitoring Configuration
+# This file demonstrates how to configure nslookup monitoring for Always On Availability Groups
+
+environments:
+  production:
+    name: "Production"
+    enabled: true
+    databases:
+      # SQL Server - Primary Node
+      - type: "sqlserver"
+        name: "PROD-SQL-Primary"
+        server: "SQL-NODE1.company.local"
+        database: "ProdDB"
+        auth: "windows"
+      
+      # SQL Server - Secondary Node
+      - type: "sqlserver"
+        name: "PROD-SQL-Secondary"
+        server: "SQL-NODE2.company.local"
+        database: "ProdDB"
+        auth: "windows"
+      
+      # SQL Server - AG Listener (Application Connection Point)
+      - type: "sqlserver"
+        name: "PROD-SQL-AG-Listener"
+        server: "PROD-AG-LISTENER.company.local"
+        database: "ProdDB"
+        auth: "sql"
+        username: "prod_monitor"
+        password: "${SQL_PROD_PASSWORD}"
+        application_intent: "ReadOnly"
+      
+      # NSLookup Monitor - AG Listener DNS Check
+      # This monitors the DNS resolution of the AG listener to detect IP staleness after failover
+      - type: "nslookup"
+        name: "AG-Listener DNS Monitor"
+        hostname: "PROD-AG-LISTENER.company.local"
+        # IMPORTANT: Set expected_ip to match your actual primary node IP address
+        # This IP should match the IP of the node currently hosting the primary replica
+        # When a failover occurs, the dashboard will alert if the resolved IP differs
+        expected_ip: "10.0.1.100"  # Example: Replace with your actual primary node IP
+        use_nslookup_command: false  # Use Python socket (faster and more reliable)
+      
+      # Optional: Monitor individual node DNS as well
+      - type: "nslookup"
+        name: "Primary Node DNS"
+        hostname: "SQL-NODE1.company.local"
+        expected_ip: "10.0.1.100"
+      
+      - type: "nslookup"
+        name: "Secondary Node DNS"
+        hostname: "SQL-NODE2.company.local"
+        expected_ip: "10.0.1.101"
+
+# Dashboard Settings
+dashboard:
+  refresh_interval: 300  # Refresh every 5 minutes
+  output_file: "monitoring_dashboard.html"
+  open_browser: true
+  timezone: "UTC"
+
+# Alert Thresholds
+thresholds:
+  sqlserver:
+    page_life_expectancy_min: 300
+    buffer_cache_hit_ratio_min: 90
+    blocked_sessions_max: 5
+  
+  nslookup:
+    # DNS resolution thresholds
+    resolution_time_warning_ms: 1000   # Warn if DNS takes longer than 1 second
+    resolution_time_critical_ms: 5000  # Critical if DNS takes longer than 5 seconds
+    
+    # IP change detection
+    alert_on_ip_change: true    # Alert when IP changes from expected (failover detection)
+    alert_on_multiple_ips: false  # Don't alert on multiple IPs (normal for some configs)
+    
+    # Resolution failure
+    consecutive_failures_critical: 3  # Alert after 3 consecutive DNS failures
+
+# Logging Configuration
+logging:
+  enabled: true
+  level: "INFO"
+  file: "monitoring_logs/dashboard_{date}.log"
+  retention_days: 30
+
+# Usage Examples:
+# ================
+#
+# 1. Monitor production environment:
+#    python3 mcp_dashboard_multi.py --config example_nslookup_config.yaml --env production
+#
+# 2. Monitor without opening browser:
+#    python3 mcp_dashboard_multi.py --config example_nslookup_config.yaml --env production --no-browser
+#
+# 3. Enable debug logging:
+#    python3 mcp_dashboard_multi.py --config example_nslookup_config.yaml --env production --debug
+#
+# Expected Results:
+# =================
+# 
+# Normal Operation:
+# - NSLookup shows "SUCCESS" status
+# - IP address matches expected_ip (10.0.1.100)
+# - Resolution time < 1000ms (green)
+#
+# After AG Failover:
+# - NSLookup shows "SUCCESS" status
+# - IP address changed to secondary node (10.0.1.101)
+# - Dashboard shows "⚠️ IP Changed!" alert
+# - This indicates successful failover, update expected_ip if this is the new primary
+#
+# DNS Issues:
+# - NSLookup shows "ERROR" status
+# - Resolution time may exceed threshold (yellow/red)
+# - Check DNS server health and network connectivity
