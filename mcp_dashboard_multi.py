@@ -431,6 +431,110 @@ class PostgreSQLMonitor(DatabaseMonitor):
         return password
 
 
+class NSLookupMonitor(DatabaseMonitor):
+    """DNS lookup monitoring for Always On Availability Groups and other endpoints"""
+    
+    def collect_metrics(self):
+        import socket
+        import subprocess
+        import platform
+        from datetime import datetime
+        
+        metrics = {
+            'name': self.name,
+            'type': 'nslookup',
+            'hostname': self.config.get('hostname', ''),
+            'ip_addresses': [],
+            'dns_status': 'UNKNOWN',
+            'resolution_time_ms': 0,
+            'last_check': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+            'previous_ip': self.config.get('expected_ip', None),
+            'ip_changed': False
+        }
+        
+        try:
+            hostname = self.config['hostname']
+            start_time = datetime.now()
+            
+            # Method 1: Python socket resolution (fast)
+            try:
+                ip_addresses = socket.getaddrinfo(hostname, None)
+                unique_ips = list(set([addr[4][0] for addr in ip_addresses]))
+                metrics['ip_addresses'] = sorted(unique_ips)
+                metrics['dns_status'] = 'SUCCESS'
+            except socket.gaierror as e:
+                metrics['status'] = 'ERROR'
+                metrics['dns_status'] = 'ERROR'
+                metrics['error'] = f"DNS resolution failed: {str(e)}"
+                logging.error(f"NSLookup {self.name}: {e}")
+                return metrics
+            
+            # Calculate resolution time
+            end_time = datetime.now()
+            metrics['resolution_time_ms'] = int((end_time - start_time).total_seconds() * 1000)
+            
+            # Method 2: Use nslookup for detailed info (optional, more detailed)
+            if self.config.get('use_nslookup_command', False):
+                try:
+                    is_windows = platform.system() == 'Windows'
+                    cmd = ['nslookup', hostname]
+                    result = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+                    metrics['nslookup_output'] = result.stdout
+                    
+                    # Parse nslookup output for additional details
+                    if result.returncode == 0:
+                        lines = result.stdout.split('\n')
+                        for line in lines:
+                            if 'Address' in line and ':' in line:
+                                # Extract IP after colon
+                                parts = line.split(':')
+                                if len(parts) > 1:
+                                    ip = parts[1].strip()
+                                    # Filter out IPv6 loopback and ensure valid IP
+                                    if ip and ip not in ['::1', '127.0.0.1'] and not ip.startswith('#'):
+                                        if ip not in metrics['ip_addresses']:
+                                            metrics['ip_addresses'].append(ip)
+                except subprocess.TimeoutExpired:
+                    logging.warning(f"NSLookup {self.name}: nslookup command timed out")
+                except Exception as e:
+                    logging.warning(f"NSLookup {self.name}: nslookup command failed: {e}")
+            
+            # Check if IP has changed from expected/previous
+            expected_ip = self.config.get('expected_ip')
+            if expected_ip:
+                if expected_ip not in metrics['ip_addresses']:
+                    metrics['ip_changed'] = True
+                    metrics['ip_change_details'] = {
+                        'expected': expected_ip,
+                        'current': metrics['ip_addresses'],
+                        'status': 'IP_MISMATCH'
+                    }
+                    logging.warning(f"NSLookup {self.name}: IP changed from {expected_ip} to {metrics['ip_addresses']}")
+            
+            # Additional checks
+            metrics['ip_count'] = len(metrics['ip_addresses'])
+            
+            # Check for multiple IPs (common in load balanced scenarios)
+            if metrics['ip_count'] > 1:
+                metrics['multiple_ips'] = True
+                metrics['notes'] = 'Multiple IP addresses detected - may indicate load balancing or DNS round-robin'
+            
+            # Validate resolution time against threshold
+            threshold_ms = self.thresholds.get('resolution_time_warning_ms', 1000)
+            if metrics['resolution_time_ms'] > threshold_ms:
+                metrics['slow_resolution'] = True
+                logging.warning(f"NSLookup {self.name}: Slow DNS resolution ({metrics['resolution_time_ms']}ms)")
+            
+            metrics['status'] = 'SUCCESS'
+            
+        except Exception as e:
+            metrics['status'] = 'ERROR'
+            metrics['error'] = str(e)
+            logging.error(f"NSLookup {self.name}: {e}")
+        
+        return metrics
+
+
 def load_config(config_file):
     """Load YAML configuration"""
     with open(config_file, 'r') as f:
@@ -459,6 +563,8 @@ def collect_environment_metrics(env_name, env_config, thresholds):
                 monitor = SnowflakeMonitor(db_config, thresholds.get('snowflake', {}))
             elif db_type == 'postgresql':
                 monitor = PostgreSQLMonitor(db_config, thresholds.get('postgresql', {}))
+            elif db_type == 'nslookup':
+                monitor = NSLookupMonitor(db_config, thresholds.get('nslookup', {}))
             else:
                 logging.warning(f"Unknown database type: {db_type}")
                 continue
@@ -502,6 +608,7 @@ def generate_html_dashboard(all_metrics, config):
         .db-type.sqlserver {{ background: #dbeafe; color: #1e40af; }}
         .db-type.snowflake {{ background: #dbeafe; color: #0369a1; }}
         .db-type.postgresql {{ background: #dbeafe; color: #075985; }}
+        .db-type.nslookup {{ background: #dcfce7; color: #166534; }}
         .metric {{ display: flex; justify-content: space-between; padding: 8px 0; border-bottom: 1px solid #e5e7eb; }}
         .metric-label {{ color: #666; font-size: 13px; }}
         .metric-value {{ font-weight: bold; color: #333; }}
@@ -615,6 +722,58 @@ def generate_html_dashboard(all_metrics, config):
                     <div class="metric">
                         <span class="metric-label">Replication Lag</span>
                         <span class="metric-value {'status-success' if lag < 60 else 'status-warning'}">{lag} sec</span>
+                    </div>
+"""
+                
+                # NSLookup metrics
+                elif db_type == 'nslookup':
+                    html += f"""
+                    <div class="metric">
+                        <span class="metric-label">Hostname</span>
+                        <span class="metric-value">{db.get('hostname', 'N/A')}</span>
+                    </div>
+                    <div class="metric">
+                        <span class="metric-label">DNS Status</span>
+                        <span class="metric-value {'status-success' if db.get('dns_status') == 'SUCCESS' else 'status-error'}">{db.get('dns_status', 'UNKNOWN')}</span>
+                    </div>
+"""
+                    if db.get('ip_addresses'):
+                        ip_list = ', '.join(db['ip_addresses'])
+                        html += f"""
+                    <div class="metric">
+                        <span class="metric-label">IP Address(es)</span>
+                        <span class="metric-value">{ip_list}</span>
+                    </div>
+"""
+                    html += f"""
+                    <div class="metric">
+                        <span class="metric-label">Resolution Time</span>
+                        <span class="metric-value {'status-warning' if db.get('slow_resolution') else ''}">{db.get('resolution_time_ms', 0)} ms</span>
+                    </div>
+"""
+                    if db.get('ip_changed'):
+                        change_details = db.get('ip_change_details', {})
+                        html += f"""
+                    <div class="metric">
+                        <span class="metric-label">IP Status</span>
+                        <span class="metric-value status-error">⚠️ IP Changed!</span>
+                    </div>
+                    <div class="metric">
+                        <span class="metric-label">Expected IP</span>
+                        <span class="metric-value">{change_details.get('expected', 'N/A')}</span>
+                    </div>
+"""
+                    if db.get('multiple_ips'):
+                        html += f"""
+                    <div class="metric">
+                        <span class="metric-label">Multiple IPs</span>
+                        <span class="metric-value status-warning">{db.get('ip_count', 0)} addresses detected</span>
+                    </div>
+"""
+                    html += f"""
+                    <div class="metric">
+                        <span class="metric-label">Last Check</span>
+                        <span class="metric-value">{db.get('last_check', 'N/A')}</span>
                     </div>
 """
             

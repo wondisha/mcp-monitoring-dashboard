@@ -64,6 +64,14 @@ environments:
         username: "qa_monitor"
         password: "${SQL_QA_PASSWORD}"
         application_intent: "ReadOnly"  # For AlwaysOn readable secondary
+      
+      # NSLookup Monitor - QA AG Listener DNS Check (if applicable)
+      # Uncomment if QA has an AG listener
+      # - type: "nslookup"
+      #   name: "QA-AG-LISTENER DNS"
+      #   hostname: "QA-AG-LISTENER.company.local"
+      #   expected_ip: ""
+      #   use_nslookup_command: false
         
       # Snowflake QA
       - type: "snowflake"
@@ -124,6 +132,13 @@ environments:
         username: "prod_monitor"
         password: "${SQL_PROD_PASSWORD}"
         application_intent: "ReadOnly"
+      
+      # NSLookup Monitor - AlwaysOn AG Listener DNS Check
+      - type: "nslookup"
+        name: "PROD-AG-LISTENER DNS"
+        hostname: "PROD-AG-LISTENER.company.local"
+        expected_ip: ""  # Set this to the expected primary IP if known
+        use_nslookup_command: false  # Use Python socket resolution (faster)
         
       # SQL Server Production - Log Shipping Secondary
       - type: "sqlserver"
@@ -246,6 +261,18 @@ thresholds:
     # Long running queries
     long_query_warning_sec: 300  # 5 minutes
     long_query_critical_sec: 1800  # 30 minutes
+
+  nslookup:
+    # DNS resolution thresholds
+    resolution_time_warning_ms: 1000  # 1 second (warn if DNS takes longer)
+    resolution_time_critical_ms: 5000  # 5 seconds (critical if DNS takes this long)
+    
+    # IP change detection
+    alert_on_ip_change: true  # Alert when IP changes from expected
+    alert_on_multiple_ips: false  # Alert when multiple IPs are returned (normal for load balancers)
+    
+    # Resolution failure
+    consecutive_failures_critical: 3  # Alert after 3 consecutive DNS failures
 
 # Logging Configuration
 logging:
