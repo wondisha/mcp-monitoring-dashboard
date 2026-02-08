@@ -137,7 +137,7 @@ environments:
       - type: "nslookup"
         name: "PROD-AG-LISTENER DNS"
         hostname: "PROD-AG-LISTENER.company.local"
-        expected_ip: ""  # Set this to the expected primary IP if known
+        expected_ip: ""  # Optional: Set to primary node IP (e.g., "10.0.1.100") to detect IP changes after failover
         use_nslookup_command: false  # Use Python socket resolution (faster)
         
       # SQL Server Production - Log Shipping Secondary

@@ -35,7 +35,10 @@ environments:
       - type: "nslookup"
         name: "AG-Listener DNS Monitor"
         hostname: "PROD-AG-LISTENER.company.local"
-        expected_ip: "10.0.1.100"  # IP of primary node - update this to your actual IP
+        # IMPORTANT: Set expected_ip to match your actual primary node IP address
+        # This IP should match the IP of the node currently hosting the primary replica
+        # When a failover occurs, the dashboard will alert if the resolved IP differs
+        expected_ip: "10.0.1.100"  # Example: Replace with your actual primary node IP
         use_nslookup_command: false  # Use Python socket (faster and more reliable)
       
       # Optional: Monitor individual node DNS as well
