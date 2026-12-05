@@ -490,7 +490,7 @@ class PerformanceDiagnosticsTests(unittest.TestCase):
               'expensive_queries': [{'execution_ms': None}]}
         findings = dashboard.performance_findings(sf, {})
         self.assertEqual(len(findings), 1)
-        self.assertIn('Clustering diagnostics', findings[0]['observation'])
+        self.assertIn('Table clustering diagnostics', findings[0]['observation'])
         self.assertIn('current database', findings[0]['next_steps'])
 
     def test_replica_timestamp_warning_explains_idle_primary(self):
@@ -635,6 +635,38 @@ class PerformanceDiagnosticsTests(unittest.TestCase):
         self.assertEqual(result['status'], 'SUCCESS')
         self.assertEqual(result['live_validation']['clustering'], 'NOT_AVAILABLE')
         self.assertIn('No current database', result['live_validation']['clustering_detail'])
+
+    def test_partial_explains_table_clustering_and_shows_warehouse_cluster_configuration(self):
+        metrics = {
+            'name': 'SF', 'type': 'snowflake', 'status': 'SUCCESS',
+            'warehouses': [{'name': '<WH>', 'size': 'MEDIUM', 'type': 'STANDARD',
+                            'min_cluster_count': 1, 'max_cluster_count': 3,
+                            'scaling_policy': 'STANDARD'}],
+            'warehouse_metadata_check': {'status': 'SUCCESS'},
+            'clustering': {'status': 'NOT_AVAILABLE',
+                           'reason': 'No current database; configure table clustering.'},
+        }
+        dashboard.SnowflakeMonitor({'name': 'SF', 'type': 'snowflake'}, {})._validation(metrics, True)
+        html = dashboard.generate_html_dashboard([{'name': 'Dev', 'databases': [metrics]}], {})
+        dialog = html.split('<dialog id="database-details-0-0"')[1].split('</dialog>')[0]
+        self.assertLess(dialog.index('Live validation: Partial'), dialog.index('Graphs at a glance'))
+        self.assertIn('Table clustering: NOT_AVAILABLE', dialog)
+        self.assertIn('No current database; configure table clustering.', dialog)
+        self.assertIn('Warehouse sizing and cluster configuration', dialog)
+        self.assertIn('Min Cluster Count</dt><dd>1', dialog)
+        self.assertIn('Max Cluster Count</dt><dd>3', dialog)
+        self.assertIn('&lt;WH&gt;', dialog)
+        self.assertNotIn('<WH>', dialog)
+        self.assertIn('Warehouse sizing and cluster configuration</dt><dd>SUCCESS', dialog)
+        self.assertIn('Table clustering</dt><dd>NOT_AVAILABLE', dialog)
+
+    def test_unavailable_warehouse_configuration_is_not_assumed_from_query_history(self):
+        metrics = {'warehouses': [{'name': 'WH', 'queries_24h': 5}],
+                   'warehouse_metadata_check': {'status': 'NOT_AVAILABLE',
+                                                'reason': '<permission denied>'}}
+        html = dashboard.render_warehouse_configuration(metrics)
+        self.assertIn('Warehouse configuration is unavailable: &lt;permission denied&gt;', html)
+        self.assertIn('Max Cluster Count</dt><dd>Not available', html)
 
     def test_query_store_collects_detailed_queries_and_hourly_trend(self):
         cursor = MagicMock()

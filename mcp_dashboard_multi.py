@@ -651,7 +651,8 @@ class SnowflakeMonitor(DatabaseMonitor):
                 cursor.execute("SELECT CURRENT_DATABASE()")
                 current_database = cursor.fetchone()
                 if not current_database or not current_database[0]:
-                    raise ValueError('No current database; configure a Snowflake database to inspect clustering.')
+                    raise ValueError('No current database; configure a Snowflake database to inspect table clustering. '
+                                     'Warehouse sizing and cluster configuration do not require a current database.')
                 cursor.execute("""
                     SELECT t.table_catalog, t.table_schema, t.table_name,
                         t.clustering_key, t.row_count, t.bytes,
@@ -1216,13 +1217,13 @@ def collect_environment_metrics(env_name, env_config, thresholds):
     return results
 
 
-def render_detail_value(value):
+def render_detail_value(value, key_labels=None):
     """Render collected metrics as escaped HTML without embedding data in scripts."""
     if isinstance(value, dict):
         if not value:
             return '<p class="detail-empty">No data collected.</p>'
         rows = ''.join(
-            f'<dt>{escape(str(key).replace("_", " ").title())}</dt>'
+            f'<dt>{escape((key_labels or {}).get(key, str(key).replace("_", " ").title()))}</dt>'
             f'<dd>{render_detail_value(item)}</dd>'
             for key, item in value.items()
         )
@@ -1374,7 +1375,7 @@ def performance_findings(db, thresholds):
         for key, name, guidance in (
                 ('warehouse_metadata_check', 'Warehouse metadata',
                  'Check the SHOW WAREHOUSES error and the monitoring role’s warehouse visibility.'),
-                ('clustering', 'Clustering diagnostics',
+                ('clustering', 'Table clustering diagnostics',
                  'Check the reported reason, current database and access to the relevant ACCOUNT_USAGE views.'),
                 ('credit_trend_check', 'Credit trend',
                  'Check the reported error and access to warehouse metering history.'),
@@ -1630,6 +1631,37 @@ def render_snapshot_graphs(db):
         return render_bar_chart('Connection capacity (snapshot)',
                                 [('Current', current), ('Remaining', max(maximum - current, 0))], 'connections')
     return ''
+
+
+def validation_check_labels(db_type):
+    if db_type == 'snowflake':
+        return {
+            'warehouse_metadata': 'Warehouse sizing and cluster configuration',
+            'warehouse_metadata_detail': 'Warehouse sizing and cluster configuration detail',
+            'clustering': 'Table clustering',
+            'clustering_detail': 'Table clustering detail',
+        }
+    return {}
+
+
+def render_warehouse_configuration(db):
+    metadata = db.get('warehouse_metadata_check', {})
+    fields = ('name', 'size', 'type', 'min_cluster_count', 'max_cluster_count',
+              'scaling_policy', 'auto_suspend_seconds', 'auto_resume')
+    warehouses = [{field: warehouse.get(field) for field in fields}
+                  for warehouse in db.get('warehouses', [])]
+    note = ('Warehouse size and minimum/maximum cluster counts are configuration, '
+            'not table clustering keys or current active cluster counts. '
+            'SHOW WAREHOUSES is limited to the current role’s visibility.')
+    content = render_detail_value(warehouses) if warehouses else (
+        '<p class="detail-empty">No warehouse configuration was collected.</p>')
+    reason = metadata.get('reason')
+    if metadata.get('status') != 'SUCCESS':
+        content = ('<p class="detail-empty">Warehouse configuration is unavailable'
+                   + (': ' + escape(str(reason)) if reason else '.')
+                   + '</p>' + content)
+    return ('<section class="detail-section"><h3>Warehouse sizing and cluster configuration</h3>'
+            f'<p class="section-note">{escape(note)}</p>{content}</section>')
 
 
 def generate_html_dashboard(all_metrics, config, *, setup_html='', setup_script=''):
@@ -1937,6 +1969,7 @@ def generate_html_dashboard(all_metrics, config, *, setup_html='', setup_script=
                     </div>
 """
             validation = db.get('live_validation')
+            validation_summary = ''
             if validation:
                 optional = [value for key, value in validation.items()
                             if key not in ('checked_at_utc', 'connection', 'core_metrics', 'error')
@@ -1946,6 +1979,22 @@ def generate_html_dashboard(all_metrics, config, *, setup_html='', setup_script=
                 issues = [(key, value) for key, value in validation.items()
                           if key not in ('checked_at_utc', 'connection', 'core_metrics', 'error')
                           and not key.endswith('_detail') and value != 'SUCCESS']
+                check_labels = validation_check_labels(db_type)
+                issues_html = ''.join(
+                    f'<p>{escape(check_labels.get(key, key.replace("_", " ").title()))}: '
+                    f'{escape(str(value))} — '
+                    f'{escape(str(validation.get(key + "_detail", "See monitor details.")))}</p>'
+                    for key, value in issues
+                )
+                if label == 'Failed' and validation.get('error'):
+                    issues_html += f'<p>{escape(str(validation["error"]))}</p>'
+                validation_summary = (
+                    '<section class="detail-section"><h3>Live validation: '
+                    f'{escape(label)}</h3>'
+                    + ('<p class="section-note">Core collection succeeded, but the following optional '
+                       'checks are incomplete:</p>' if label == 'Partial' else '')
+                    + issues_html + '</section>'
+                )
                 html += f"""
                     <div class="metric">
                         <span class="metric-label">Live validation</span>
@@ -1953,11 +2002,7 @@ def generate_html_dashboard(all_metrics, config, *, setup_html='', setup_script=
                     </div>
 """
                 if issues:
-                    html += '<div class="chart-empty"><strong>Unavailable checks</strong>' + ''.join(
-                        f'<p>{escape(key.replace("_", " ").title())}: {escape(str(value))} — '
-                        f'{escape(str(validation.get(key + "_detail", "See monitor details.")))}</p>'
-                        for key, value in issues
-                    ) + '</div>'
+                    html += '<div class="chart-empty"><strong>Unavailable checks</strong>' + issues_html + '</div>'
             snapshot_graphs = render_snapshot_graphs(db)
             html += snapshot_graphs
             html += """
@@ -1965,6 +2010,8 @@ def generate_html_dashboard(all_metrics, config, *, setup_html='', setup_script=
                 </div>
 """
             detail_sections = []
+            if validation_summary:
+                detail_sections.append(validation_summary)
             if db_type in ('sqlserver', 'snowflake', 'postgresql', 'docker', 'kubernetes'):
                 if db_type in ('docker', 'kubernetes'):
                     container_content = (render_findings(ordered_findings) if findings else
@@ -1986,6 +2033,8 @@ def generate_html_dashboard(all_metrics, config, *, setup_html='', setup_script=
                     'Snowflake account history can be delayed.</p>'
                     f'{graph_content}</section>'
                 )
+                if db_type == 'snowflake' and status == 'SUCCESS':
+                    detail_sections.append(render_warehouse_configuration(db))
                 if status == 'SUCCESS':
                     content = (render_findings(ordered_findings) if findings else
                                '<p class="detail-empty">No configured performance signals triggered '
@@ -2062,11 +2111,14 @@ def generate_html_dashboard(all_metrics, config, *, setup_html='', setup_script=
                 if key in ('name', 'type', 'status'):
                     continue
                 label = str(key).replace('_', ' ').title()
+                if db_type == 'snowflake' and key == 'clustering':
+                    label = 'Table clustering (current database)'
                 if db_type == 'sqlserver' and key in ('sessions', 'performance'):
                     label += ' (instance-wide)'
+                key_labels = validation_check_labels(db_type) if key == 'live_validation' else None
                 detail_sections.append(
                     f'<section class="detail-section"><h3>{escape(label)}</h3>'
-                    f'{render_detail_value(value)}</section>'
+                    f'{render_detail_value(value, key_labels)}</section>'
                 )
             if not detail_sections:
                 detail_sections.append('<p class="detail-empty">No metrics collected.</p>')
