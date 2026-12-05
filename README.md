@@ -100,6 +100,11 @@ python mcp_dashboard_multi.py --env all --no-browser
 
 The HTML report is written to `monitoring_dashboard.html` by default. Use `--config <path>` to select another YAML file and `--debug` for verbose logging.
 
+Use the **Category** selector to filter configured monitor results by database type.
+Select a database card to view its collected details. An empty category means no
+results were collected for that type; configure a target and rerun the monitor to
+add it. Reopening or reloading the HTML alone does not collect new metrics.
+
 For scheduled execution, keep the working directory stable and ensure the service account can write the output file and log directory.
 
 ## Legacy single-dashboard script

@@ -74,6 +74,7 @@ class SQLServerMonitor(DatabaseMonitor):
             'DRIVER={ODBC Driver 17 for SQL Server};'
             f"SERVER={quote(self.config['server'])};"
             f"DATABASE={quote(self.config['database'])};"
+            'APP={MCP Monitoring Dashboard};'
         )
         if self.config.get('auth', 'windows') == 'windows':
             conn_str += 'Trusted_Connection=yes;'
@@ -119,6 +120,7 @@ class SQLServerMonitor(DatabaseMonitor):
                 FROM sys.dm_exec_sessions s
                 LEFT JOIN sys.dm_exec_requests r ON s.session_id = r.session_id
                 WHERE s.is_user_process = 1
+                  AND (s.program_name IS NULL OR s.program_name <> 'MCP Monitoring Dashboard')
             """)
             row = cursor.fetchone()
             metrics['sessions'] = {
@@ -750,6 +752,28 @@ def collect_environment_metrics(env_name, env_config, thresholds):
     return results
 
 
+def render_detail_value(value):
+    """Render collected metrics as escaped HTML without embedding data in scripts."""
+    if isinstance(value, dict):
+        if not value:
+            return '<p class="detail-empty">No data collected.</p>'
+        rows = ''.join(
+            f'<dt>{escape(str(key).replace("_", " ").title())}</dt>'
+            f'<dd>{render_detail_value(item)}</dd>'
+            for key, item in value.items()
+        )
+        return f'<dl class="detail-list">{rows}</dl>'
+    if isinstance(value, (list, tuple)):
+        if not value:
+            return '<p class="detail-empty">No data collected.</p>'
+        return '<ol class="detail-items">' + ''.join(
+            f'<li>{render_detail_value(item)}</li>' for item in value
+        ) + '</ol>'
+    if value is None:
+        return 'Not available'
+    return escape(str(value))
+
+
 def generate_html_dashboard(all_metrics, config):
     """Generate multi-environment HTML dashboard"""
     timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
@@ -770,8 +794,29 @@ def generate_html_dashboard(all_metrics, config):
         .env-title {{ font-size: 24px; color: #667eea; border-bottom: 2px solid #667eea; padding-bottom: 10px; margin-bottom: 15px; }}
         .db-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(350px, 1fr)); gap: 15px; }}
         .db-card {{ background: #f9fafb; border-radius: 8px; padding: 15px; border-left: 4px solid #667eea; }}
+        .db-card {{ cursor: pointer; }}
         .db-card.error {{ border-left-color: #ef4444; }}
         .db-name {{ font-size: 18px; font-weight: bold; color: #333; margin-bottom: 10px; }}
+        .db-details-trigger {{ display: block; border: 0; padding: 0; background: none; color: #3730a3; text-align: left; font: inherit; cursor: pointer; }}
+        .db-details-trigger:hover {{ text-decoration: underline; }}
+        .db-details-trigger:focus-visible, select:focus-visible, .close-details:focus-visible {{ outline: 3px solid #4338ca; outline-offset: 3px; }}
+        .view-details {{ color: #4338ca; font-size: 13px; margin-top: 12px; }}
+        .filters {{ display: flex; align-items: center; gap: 10px; margin-top: 16px; }}
+        .filters select {{ padding: 8px; border: 1px solid #9ca3af; border-radius: 4px; background: white; font: inherit; }}
+        .no-results {{ background: white; padding: 20px; border-radius: 8px; margin-bottom: 15px; }}
+        [hidden] {{ display: none !important; }}
+        dialog {{ width: min(800px, 94vw); max-height: 85vh; margin: auto; padding: 24px; border: 0; border-radius: 10px; box-shadow: 0 8px 30px #0005; overflow: auto; }}
+        dialog::backdrop {{ background: #0009; }}
+        .dialog-header {{ display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; margin-bottom: 16px; }}
+        .close-details {{ border: 1px solid #a5b4fc; background: #eef2ff; padding: 8px 12px; border-radius: 4px; cursor: pointer; }}
+        .detail-section {{ border-top: 1px solid #e5e7eb; padding: 14px 0; overflow-wrap: anywhere; }}
+        .detail-section h3 {{ color: #3730a3; margin-bottom: 8px; }}
+        .detail-list {{ display: grid; grid-template-columns: minmax(120px, 1fr) 2fr; gap: 8px; }}
+        .detail-list dt {{ font-weight: 600; }}
+        .detail-list dd {{ margin: 0; }}
+        .detail-items {{ padding-left: 24px; }}
+        .detail-items > li {{ margin: 8px 0; }}
+        .detail-empty {{ color: #6b7280; }}
         .db-type {{ display: inline-block; padding: 3px 10px; border-radius: 12px; font-size: 11px; font-weight: bold; margin-bottom: 10px; }}
         .db-type.sqlserver {{ background: #dbeafe; color: #1e40af; }}
         .db-type.snowflake {{ background: #dbeafe; color: #0369a1; }}
@@ -794,11 +839,23 @@ def generate_html_dashboard(all_metrics, config):
         <div class="header">
             <h1>🖥️ Multi-Environment Database Monitoring Dashboard</h1>
             <div class="timestamp">Last Updated: {timestamp}</div>
+            <div class="filters">
+                <label for="database-type">Category</label>
+                <select id="database-type">
+                    <option value="all">All categories</option>
+                    <option value="sqlserver">SQL Server</option>
+                    <option value="snowflake">Snowflake</option>
+                    <option value="postgresql">PostgreSQL</option>
+                    <option value="nslookup">DNS</option>
+                </select>
+            </div>
         </div>
+        <p class="no-results" id="no-results" role="status" hidden>No monitors found for this category. Configure and run a monitor to see results.</p>
 """
     
     # Add each environment
-    for env_metrics in all_metrics:
+    dialogs = []
+    for env_index, env_metrics in enumerate(all_metrics):
         env_name = escape(str(env_metrics['name']))
         databases = env_metrics['databases']
         
@@ -808,17 +865,19 @@ def generate_html_dashboard(all_metrics, config):
             <div class="db-grid">
 """
         
-        for db in databases:
+        for db_index, db in enumerate(databases):
             db_name = escape(str(db.get('name', 'Unknown')))
-            db_type = db.get('type', 'unknown')
-            status = db.get('status', 'UNKNOWN')
+            db_type = str(db.get('type', 'unknown'))
+            safe_db_type = escape(db_type, quote=True)
+            status = escape(str(db.get('status', 'UNKNOWN')))
+            dialog_id = f'database-details-{env_index}-{db_index}'
             
             card_class = 'db-card error' if status == 'ERROR' else 'db-card'
             
             html += f"""
-                <div class="{card_class}">
-                    <div class="db-name">{db_name}</div>
-                    <span class="db-type {db_type}">{db_type.upper()}</span>
+                <div class="{card_class}" data-db-type="{safe_db_type}" data-dialog="{dialog_id}">
+                    <div class="db-name"><button type="button" class="db-details-trigger" aria-haspopup="dialog" aria-controls="{dialog_id}">{db_name}</button></div>
+                    <span class="db-type {safe_db_type}">{escape(db_type.upper())}</span>
                     <span class="badge badge-{'success' if status == 'SUCCESS' else 'error'}">{status}</span>
 """
             
@@ -898,15 +957,15 @@ def generate_html_dashboard(all_metrics, config):
                     html += f"""
                     <div class="metric">
                         <span class="metric-label">Hostname</span>
-                        <span class="metric-value">{db.get('hostname', 'N/A')}</span>
+                        <span class="metric-value">{escape(str(db.get('hostname', 'N/A')))}</span>
                     </div>
                     <div class="metric">
                         <span class="metric-label">DNS Status</span>
-                        <span class="metric-value {'status-success' if db.get('dns_status') == 'SUCCESS' else 'status-error'}">{db.get('dns_status', 'UNKNOWN')}</span>
+                        <span class="metric-value {'status-success' if db.get('dns_status') == 'SUCCESS' else 'status-error'}">{escape(str(db.get('dns_status', 'UNKNOWN')))}</span>
                     </div>
 """
                     if db.get('ip_addresses'):
-                        ip_list = ', '.join(db['ip_addresses'])
+                        ip_list = escape(', '.join(db['ip_addresses']))
                         html += f"""
                     <div class="metric">
                         <span class="metric-label">IP Address(es)</span>
@@ -928,7 +987,7 @@ def generate_html_dashboard(all_metrics, config):
                     </div>
                     <div class="metric">
                         <span class="metric-label">Expected IP</span>
-                        <span class="metric-value">{change_details.get('expected', 'N/A')}</span>
+                        <span class="metric-value">{escape(str(change_details.get('expected', 'N/A')))}</span>
                     </div>
 """
                     if db.get('multiple_ips'):
@@ -941,26 +1000,69 @@ def generate_html_dashboard(all_metrics, config):
                     html += f"""
                     <div class="metric">
                         <span class="metric-label">Last Check</span>
-                        <span class="metric-value">{db.get('last_check', 'N/A')}</span>
+                        <span class="metric-value">{escape(str(db.get('last_check', 'N/A')))}</span>
                     </div>
 """
             
             html += """
+                    <div class="view-details" aria-hidden="true">View details →</div>
                 </div>
 """
+            detail_sections = []
+            for key, value in db.items():
+                if key in ('name', 'type', 'status'):
+                    continue
+                label = str(key).replace('_', ' ').title()
+                if db_type == 'sqlserver' and key in ('sessions', 'performance'):
+                    label += ' (instance-wide)'
+                detail_sections.append(
+                    f'<section class="detail-section"><h3>{escape(label)}</h3>'
+                    f'{render_detail_value(value)}</section>'
+                )
+            if not detail_sections:
+                detail_sections.append('<p class="detail-empty">No metrics collected.</p>')
+            dialogs.append(f"""
+        <dialog id="{dialog_id}" aria-labelledby="{dialog_id}-title">
+            <div class="dialog-header">
+                <div><h2 id="{dialog_id}-title">{db_name}</h2><p>{escape(db_type.upper())} · {status}</p></div>
+                <form method="dialog"><button class="close-details" type="submit">Close</button></form>
+            </div>
+            {''.join(detail_sections)}
+        </dialog>
+""")
         
         html += """
             </div>
         </div>
 """
     
+    html += ''.join(dialogs)
     html += f"""
         <div class="refresh-info">
-            🔄 Dashboard auto-refreshes every {config.get('dashboard', {}).get('refresh_interval', 300) // 60} minutes
+            Report reloads every {config.get('dashboard', {}).get('refresh_interval', 300) // 60} minutes. Run the monitor again to collect new data.
         </div>
     </div>
     
     <script>
+        const category = document.getElementById('database-type');
+        const cards = document.querySelectorAll('.db-card');
+        const sections = document.querySelectorAll('.env-section');
+        function filterCards() {{
+            let visible = 0;
+            cards.forEach(card => {{
+                card.hidden = category.value !== 'all' && card.dataset.dbType !== category.value;
+                if (!card.hidden) visible++;
+            }});
+            sections.forEach(section => {{
+                section.hidden = !section.querySelector('.db-card:not([hidden])');
+            }});
+            document.getElementById('no-results').hidden = visible !== 0;
+        }}
+        category.addEventListener('change', filterCards);
+        filterCards();
+        cards.forEach(card => card.addEventListener('click', () => {{
+            document.getElementById(card.dataset.dialog).showModal();
+        }}));
         setTimeout(() => location.reload(), {config.get('dashboard', {}).get('refresh_interval', 300)} * 1000);
     </script>
 </body>

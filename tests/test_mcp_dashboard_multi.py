@@ -177,6 +177,7 @@ class SQLDiscoveryTests(unittest.TestCase):
         self.assertIn('DATABASE={a}};PWD=evil};', connection_string)
         self.assertIn('PWD={a}};secret};', connection_string)
         self.assertIn('Encrypt=yes;TrustServerCertificate=no;', connection_string)
+        self.assertIn('APP={MCP Monitoring Dashboard};', connection_string)
 
     def test_collection_uses_database_totals_and_closes_connection(self):
         self.cursor.fetchone.side_effect = [(4, 1, 3, 0), (200.0, 100.0, 0)]
@@ -186,6 +187,8 @@ class SQLDiscoveryTests(unittest.TestCase):
         self.assertEqual(result['status'], 'SUCCESS')
         self.assertEqual(result['storage']['used_percent'], 50.0)
         self.assertIn('SUM(size', self.cursor.execute.call_args_list[1].args[0])
+        self.assertIn("s.program_name <> 'MCP Monitoring Dashboard'",
+                      self.cursor.execute.call_args_list[0].args[0])
         self.conn.close.assert_called_once()
 
     def test_missing_storage_information_is_an_error(self):
@@ -232,6 +235,25 @@ class SQLDiscoveryTests(unittest.TestCase):
         }], {})
         self.assertIn('WONDI / &lt;script&gt;', html)
         self.assertIn('&lt;unsafe&gt;', html)
+
+    def test_dashboard_contains_filter_and_separate_escaped_details(self):
+        html = dashboard.generate_html_dashboard([{
+            'name': 'Development',
+            'databases': [
+                {'name': 'WONDI / AdminDB', 'type': 'sqlserver', 'status': 'SUCCESS',
+                 'sessions': {'total': 5}, 'storage': {'used_percent': 25},
+                 'top_queries': [{'query': '<script>alert(1)</script>', 'cpu_ms': 7}]},
+                {'name': 'Snowflake', 'type': 'snowflake', 'status': 'ERROR', 'error': 'Offline'},
+            ],
+        }], {})
+        self.assertIn('<select id="database-type">', html)
+        self.assertIn('data-db-type="sqlserver"', html)
+        self.assertIn('data-db-type="snowflake"', html)
+        self.assertIn('aria-controls="database-details-0-0"', html)
+        self.assertIn('aria-controls="database-details-0-1"', html)
+        self.assertIn('Sessions (instance-wide)', html)
+        self.assertIn('&lt;script&gt;alert(1)&lt;/script&gt;', html)
+        self.assertNotIn('<script>alert(1)</script>', html)
 
 
 if __name__ == '__main__':
