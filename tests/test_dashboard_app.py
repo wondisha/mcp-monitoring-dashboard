@@ -127,6 +127,15 @@ class DashboardAppTests(unittest.TestCase):
         self.assertIn('Enable Query Store', page)
         self.assertIn('Data file storage (snapshot)', page)
 
+    def test_build_container_targets_use_local_context(self):
+        for kind in ('docker', 'kubernetes'):
+            self.assertEqual(app.build_target({'type': kind, 'name': 'Containers'}),
+                             {'type': kind, 'name': 'Containers'})
+        status, page = self.request('GET', '/')
+        self.assertEqual(status, 200)
+        self.assertIn('<option value="docker">Docker</option>', page)
+        self.assertIn('<option value="kubernetes">Kubernetes</option>', page)
+
 
 if __name__ == '__main__':
     unittest.main()

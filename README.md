@@ -8,6 +8,7 @@ A Python monitoring dashboard for SQL Server, Snowflake, PostgreSQL, and DNS end
 - Snowflake warehouse activity, credit usage, storage, spills, and active queries
 - PostgreSQL connections, cache hit ratio, long-running queries, and replica lag
 - DNS/NSLookup resolution and IP change detection
+- Docker container states and Kubernetes pod/container states using local CLI contexts
 
 ## Requirements
 
@@ -126,6 +127,42 @@ live activity; warehouse metadata from `SHOW WAREHOUSES` is limited to the
 current role's visibility. Empty charts mean no measurements, not zero activity.
 Configure a Snowflake database (or a role default database) for table clustering
 checks; without a current database, the dashboard reports clustering as unavailable.
+
+The Snowflake card lists each unavailable optional check and its reason directly
+under **Partial**. “No configured performance signals triggered” is a separate
+statement about thresholds; it does not explain validation status.
+
+Snowflake extended details include up to 30 largest table-storage records with
+active, Time Travel, Fail-safe and clone-retained bytes and the retained-to-active
+ratio (unavailable when active bytes are zero). Dropped versions can still incur
+storage costs. The ratio is a snapshot, not an actual churn rate. Replication
+shows up to 50 refresh phases from the last seven days on the secondary account,
+including job IDs and errors; account usage may lag by up to three hours and an
+empty history does not prove replication is healthy. Cache analysis shows the
+bytes-scanned-weighted local disk cache fraction for warehouses with data scans in
+the last 24 hours, not the result-cache hit rate. Review representative query
+profiles and warehouse suspend/resume patterns before drawing conclusions.
+An informational cache lead is shown for a warehouse below 20% when at least
+1 GiB and five data-scanning queries were observed; this is a heuristic, not a
+failure or a universal target.
+Storage and query-history views also have ingestion delay. Snowpark Container
+Services information is limited to 100 compute pools and services visible to the
+current role; empty lists do not prove none exist. The checks require access to
+the relevant `SNOWFLAKE.ACCOUNT_USAGE` views and SHOW commands. No resources are
+created, modified or restarted.
+
+To monitor external containers, select **Docker** or **Kubernetes** and add a
+monitor in the interactive app. Docker uses `docker ps -a` with the app user's
+current Docker context; Kubernetes uses `kubectl get pods --all-namespaces` with
+the current Kubernetes context. The app machine needs the CLI, configured access,
+and Kubernetes permission to list pods across namespaces. This is a snapshot of
+states, readiness and restart counts; Docker `stats --no-stream` or Kubernetes
+`top pods` adds point-in-time CPU and memory where available. Kubernetes resource
+metrics require Metrics Server and access to its metrics API; failures are shown
+separately. This is not a full cluster health check or continuous monitoring and
+does not collect logs. Accessing a Docker daemon is highly privileged; run the
+dashboard only as a trusted user and restrict access. `kubectl` authentication
+plugins configured on that machine may execute when connecting.
 
 ### Performance troubleshooting
 

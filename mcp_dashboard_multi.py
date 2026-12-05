@@ -12,6 +12,7 @@ import json
 import argparse
 import logging
 import math
+import subprocess
 import webbrowser
 from html import escape
 from dotenv import load_dotenv
@@ -87,7 +88,12 @@ class DatabaseMonitor:
         if metrics.get('type') == 'snowflake' and connected:
             for key, label in (('warehouse_metadata_check', 'warehouse_metadata'),
                                ('credit_trend_check', 'credit_trend'),
-                               ('clustering', 'clustering')):
+                               ('clustering', 'clustering'),
+                               ('table_storage', 'table_storage'),
+                               ('replication_history', 'replication_history'),
+                               ('cache_analysis', 'cache_analysis'),
+                               ('compute_pools', 'compute_pools'),
+                               ('snowpark_services', 'snowpark_services')):
                 result = metrics.get(key, {})
                 checks[label] = result.get('status', 'NOT_CHECKED')
                 if result.get('reason'):
@@ -381,6 +387,70 @@ class SQLServerMonitor(DatabaseMonitor):
 
 class SnowflakeMonitor(DatabaseMonitor):
     """Snowflake monitoring"""
+
+    def _optional_rows(self, cursor, metrics, key, query, fields):
+        try:
+            cursor.execute(query)
+            metrics[key] = {'status': 'SUCCESS', 'rows': [
+                {field: str(value) if isinstance(value, datetime) else value
+                 for field, value in zip(fields, row)}
+                for row in cursor.fetchall()
+            ]}
+        except Exception as error:
+            message = self._error_message(error)
+            metrics[key] = {'status': 'NOT_AVAILABLE', 'reason': message}
+            logging.warning("Snowflake %s %s: %s", key, self.name, message)
+
+    def _optional_show(self, cursor, metrics, key, query, fields):
+        try:
+            cursor.execute(query)
+            columns = {column[0].lower(): index for index, column in enumerate(cursor.description)}
+            missing = [field for field in fields if field not in columns]
+            if missing:
+                raise ValueError(f"{query} did not return columns: {', '.join(missing)}")
+            metrics[key] = {'status': 'SUCCESS', 'scope': 'Objects visible to the current role',
+                            'rows': [{field: row[columns[field]] for field in fields}
+                                     for row in cursor.fetchall()]}
+        except Exception as error:
+            message = self._error_message(error)
+            metrics[key] = {'status': 'NOT_AVAILABLE', 'reason': message}
+            logging.warning("Snowflake %s %s: %s", key, self.name, message)
+
+    def _collect_extended_diagnostics(self, cursor, metrics):
+        self._optional_rows(cursor, metrics, 'table_storage', """
+            SELECT TABLE_CATALOG, TABLE_SCHEMA, TABLE_NAME, IS_TRANSIENT, DELETED,
+                ACTIVE_BYTES, TIME_TRAVEL_BYTES, FAILSAFE_BYTES, RETAINED_FOR_CLONE_BYTES,
+                (TIME_TRAVEL_BYTES + FAILSAFE_BYTES + RETAINED_FOR_CLONE_BYTES) /
+                    NULLIF(ACTIVE_BYTES, 0)
+            FROM SNOWFLAKE.ACCOUNT_USAGE.TABLE_STORAGE_METRICS
+            ORDER BY ACTIVE_BYTES + TIME_TRAVEL_BYTES + FAILSAFE_BYTES + RETAINED_FOR_CLONE_BYTES DESC
+            LIMIT 30
+        """, ('database', 'schema', 'table', 'transient', 'deleted', 'active_bytes',
+              'time_travel_bytes', 'failsafe_bytes', 'retained_for_clone_bytes',
+              'retained_to_active_ratio'))
+        self._optional_rows(cursor, metrics, 'replication_history', """
+            SELECT REPLICATION_GROUP_NAME, PHASE_NAME, START_TIME, END_TIME,
+                JOB_UUID, PRIMARY_SNAPSHOT_TIMESTAMP, TO_JSON(ERROR)
+            FROM SNOWFLAKE.ACCOUNT_USAGE.REPLICATION_GROUP_REFRESH_HISTORY
+            WHERE START_TIME >= DATEADD(DAY, -7, CURRENT_TIMESTAMP())
+            ORDER BY START_TIME DESC LIMIT 50
+        """, ('group', 'phase', 'start_time', 'end_time', 'job_id', 'snapshot_time', 'error'))
+        self._optional_rows(cursor, metrics, 'cache_analysis', """
+            SELECT WAREHOUSE_NAME, COUNT(*), SUM(BYTES_SCANNED),
+                SUM(BYTES_SCANNED * PERCENTAGE_SCANNED_FROM_CACHE) /
+                    NULLIF(SUM(BYTES_SCANNED), 0) * 100
+            FROM SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY
+            WHERE START_TIME >= DATEADD(HOUR, -24, CURRENT_TIMESTAMP())
+                AND WAREHOUSE_NAME IS NOT NULL AND BYTES_SCANNED > 0
+                AND PERCENTAGE_SCANNED_FROM_CACHE IS NOT NULL
+            GROUP BY WAREHOUSE_NAME ORDER BY SUM(BYTES_SCANNED) DESC LIMIT 20
+        """, ('warehouse', 'queries_scanning_data', 'bytes_scanned', 'weighted_local_cache_percent'))
+        self._optional_show(cursor, metrics, 'compute_pools', 'SHOW COMPUTE POOLS LIMIT 100',
+                            ('name', 'state', 'min_nodes', 'max_nodes', 'active_nodes',
+                             'idle_nodes', 'target_nodes', 'instance_family'))
+        self._optional_show(cursor, metrics, 'snowpark_services', 'SHOW SERVICES IN ACCOUNT LIMIT 100',
+                            ('name', 'status', 'database_name', 'schema_name', 'compute_pool',
+                             'current_instances', 'target_instances'))
     
     def collect_metrics(self):
         if not snowflake:
@@ -633,6 +703,8 @@ class SnowflakeMonitor(DatabaseMonitor):
                 'local_spill_gb': round(row[4] or 0, 3),
                 'remote_spill_gb': round(row[5] or 0, 3)
             } for row in cursor.fetchall()]
+
+            self._collect_extended_diagnostics(cursor, metrics)
             
             metrics['status'] = 'SUCCESS'
             
@@ -770,6 +842,69 @@ class PostgreSQLMonitor(DatabaseMonitor):
         return self._validation(metrics, conn is not None)
 
 
+class ContainerMonitor(DatabaseMonitor):
+    """Read container status using the local Docker or Kubernetes context."""
+
+    def collect_metrics(self):
+        kind = self.config['type']
+        metrics = {'name': self.name, 'type': kind, 'status': 'ERROR'}
+        try:
+            if kind == 'docker':
+                command = ['docker', 'ps', '-a', '--format', '{{json .}}']
+            else:
+                command = ['kubectl', 'get', 'pods', '--all-namespaces', '-o', 'json',
+                           '--request-timeout=15s']
+            result = subprocess.run(command, capture_output=True, text=True, timeout=30, check=True)
+            if kind == 'docker':
+                rows = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+                metrics['containers'] = [{
+                    'name': row.get('Names'), 'image': row.get('Image'),
+                    'state': row.get('State'), 'status': row.get('Status')
+                } for row in rows]
+            else:
+                data = json.loads(result.stdout)
+                metrics['pods'] = [{
+                    'namespace': pod.get('metadata', {}).get('namespace'),
+                    'name': pod.get('metadata', {}).get('name'),
+                    'phase': pod.get('status', {}).get('phase'),
+                    'containers': [{
+                        'name': item.get('name'), 'ready': item.get('ready'),
+                        'restart_count': item.get('restartCount'),
+                        'waiting_reason': item.get('state', {}).get('waiting', {}).get('reason')
+                    } for item in pod.get('status', {}).get('containerStatuses', [])]
+                } for pod in data['items']]
+            metrics['status'] = 'SUCCESS'
+            try:
+                if kind == 'docker':
+                    resource_command = ['docker', 'stats', '--all', '--no-stream', '--format', '{{json .}}']
+                else:
+                    resource_command = ['kubectl', 'top', 'pods', '--all-namespaces', '--no-headers',
+                                        '--request-timeout=15s']
+                usage = subprocess.run(resource_command, capture_output=True, text=True, timeout=30, check=True)
+                if kind == 'docker':
+                    metrics['resources'] = {'status': 'SUCCESS', 'rows': [{
+                        'name': row.get('Name'), 'cpu': row.get('CPUPerc'),
+                        'memory': row.get('MemUsage'), 'memory_percent': row.get('MemPerc')
+                    } for row in (json.loads(line) for line in usage.stdout.splitlines() if line.strip())]}
+                else:
+                    rows = [line.split() for line in usage.stdout.splitlines() if line.strip()]
+                    if any(len(row) < 4 for row in rows):
+                        raise ValueError('Unexpected kubectl top output')
+                    metrics['resources'] = {'status': 'SUCCESS', 'rows': [
+                        {'namespace': row[0], 'pod': row[1], 'cpu': row[2], 'memory': row[3]}
+                        for row in rows]}
+            except (OSError, subprocess.SubprocessError, ValueError) as error:
+                detail = error.stderr if isinstance(error, subprocess.CalledProcessError) else str(error)
+                metrics['resources'] = {'status': 'NOT_AVAILABLE',
+                                        'reason': detail.strip() if detail else str(error)}
+                logging.warning("%s resource usage %s: %s", kind, self.name, metrics['resources']['reason'])
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError) as error:
+            detail = error.stderr if isinstance(error, subprocess.CalledProcessError) else str(error)
+            metrics['error'] = self._error_message(detail.strip() if detail else str(error))
+            logging.error("%s %s: %s", kind, self.name, metrics['error'])
+        return metrics
+
+
 class NSLookupMonitor(DatabaseMonitor):
     """DNS lookup monitoring for Always On Availability Groups and other endpoints"""
     
@@ -901,6 +1036,8 @@ def validate_config(config, env_names=None):
         'snowflake': ('account', 'user', 'password', 'warehouse'),
         'postgresql': ('host', 'database', 'user', 'password'),
         'nslookup': ('hostname',),
+        'docker': (),
+        'kubernetes': (),
     }
     placeholder_markers = (
         'YOUR_',
@@ -991,6 +1128,9 @@ def collect_environment_metrics(env_name, env_config, thresholds):
                 collect = monitor.collect_metrics
             elif db_type == 'nslookup':
                 monitor = NSLookupMonitor(db_config, thresholds.get('nslookup', {}))
+                collect = monitor.collect_metrics
+            elif db_type in ('docker', 'kubernetes'):
+                monitor = ContainerMonitor(db_config, {})
                 collect = monitor.collect_metrics
             else:
                 logging.warning(f"Unknown database type: {db_type}")
@@ -1181,10 +1321,72 @@ def performance_findings(db, thresholds):
                 ('clustering', 'Clustering diagnostics',
                  'Check the reported reason, current database and access to the relevant ACCOUNT_USAGE views.'),
                 ('credit_trend_check', 'Credit trend',
-                 'Check the reported error and access to warehouse metering history.')):
+                 'Check the reported error and access to warehouse metering history.'),
+                ('table_storage', 'Table storage',
+                 'Check access to TABLE_STORAGE_METRICS and the reported error.'),
+                ('replication_history', 'Replication history',
+                 'Check access to REPLICATION_GROUP_REFRESH_HISTORY in the secondary account.'),
+                ('cache_analysis', 'Cache analysis',
+                 'Check access to QUERY_HISTORY and the reported error.'),
+                ('compute_pools', 'Compute pools',
+                 'Check access to SHOW COMPUTE POOLS and the reported error.'),
+                ('snowpark_services', 'Snowpark services',
+                 'Check access to SHOW SERVICES and the reported error.')):
             result = db.get(key, {})
             if result.get('status') == 'NOT_AVAILABLE':
                 add('Info', f'{name} is unavailable.', guidance + ' Refresh after resolving the issue.')
+        failed_refreshes = [row for row in db.get('replication_history', {}).get('rows', [])
+                            if row.get('phase') in ('FAILED', 'CANCELED')]
+        if failed_refreshes:
+            add('Warning', f'{len(failed_refreshes)} failed or canceled replication phases shown in the last 7 days.',
+                'Inspect the replication group, job ID and error in replication history; verify the '
+                'source and target account, privileges and schedule before retrying. ACCOUNT_USAGE can be delayed.')
+        waiting = [row for row in db.get('snowpark_services', {}).get('rows', [])
+                   if row.get('current_instances') is not None and row.get('target_instances') is not None
+                   and row['current_instances'] < row['target_instances']]
+        if waiting:
+            add('Warning', f'{len(waiting)} Snowpark service(s) have fewer current than target instances.',
+                'Check service instance status and compute pool capacity. This may be a normal scaling transition; '
+                'verify resource limits and costs before changing capacity.')
+        retained = [row for row in db.get('table_storage', {}).get('rows', [])
+                    if row.get('retained_to_active_ratio') is not None
+                    and row['retained_to_active_ratio'] >= 1
+                    and sum(row.get(key) or 0 for key in
+                            ('time_travel_bytes', 'failsafe_bytes', 'retained_for_clone_bytes')) >= 1024 ** 3]
+        if retained:
+            add('Info', f'{len(retained)} sampled table storage record(s) have at least 1 GiB retained '
+                'and retained bytes at least as large as active bytes.',
+                'Review the affected table versions, retention settings, update/delete patterns and clones. '
+                'The ratio is a snapshot, not a measured churn rate. Assess recovery requirements before '
+                'changing retention or dropping clones.')
+        low_cache = [row for row in db.get('cache_analysis', {}).get('rows', [])
+                     if row.get('weighted_local_cache_percent') is not None
+                     and row['weighted_local_cache_percent'] < 20
+                     and (row.get('bytes_scanned') or 0) >= 1024 ** 3
+                     and (row.get('queries_scanning_data') or 0) >= 5]
+        if low_cache:
+            add('Info', f'{len(low_cache)} warehouse(s) have under 20% weighted local cache '
+                'usage among sampled 24-hour scans of at least 1 GiB and 5 queries.',
+                'A low cache fraction alone is not a fault: compare repeated-query profiles, '
+                'partition pruning and warehouse suspend/resume patterns. Consider workload and cost '
+                'before changing auto-suspend; this metric is not a result-cache hit rate.')
+    elif kind == 'docker':
+        stopped = [item for item in db.get('containers', []) if item.get('state') != 'running']
+        if stopped:
+            add('Info', f'{len(stopped)} Docker container(s) are not running.',
+                'Determine whether each container should be running; inspect its status and logs before restarting it.')
+    elif kind == 'kubernetes':
+        problematic = [pod for pod in db.get('pods', []) if pod.get('phase') in ('Failed', 'Unknown')
+                       or any(c.get('waiting_reason') in ('CrashLoopBackOff', 'ImagePullBackOff', 'ErrImagePull')
+                              for c in pod.get('containers', []))]
+        if problematic:
+            add('Warning', f'{len(problematic)} pod(s) have a failed or waiting state.',
+                'Inspect pod events, container restart counts and logs; check image access and resource '
+                'limits before changing workloads. Completed jobs may be expected.')
+    if kind in ('docker', 'kubernetes') and db.get('resources', {}).get('status') == 'NOT_AVAILABLE':
+        add('Info', 'Container CPU and memory measurements are unavailable.',
+            'Check the resource collection error; for Kubernetes verify Metrics Server and authorization. '
+            'For Docker verify daemon access, then refresh.')
     return findings
 
 
@@ -1284,11 +1486,23 @@ def render_snapshot_graphs(db):
         credits = sorted(db.get('credits', {}).items(), key=lambda item: item[1], reverse=True)
         queries = [(q.get('query_id', 'Unknown'), q.get('execution_ms') / 1000)
                    for q in db.get('expensive_queries', []) if q.get('execution_ms') is not None]
+        cache = db.get('cache_analysis', {}).get('rows', [])
+        cache_graph = render_bar_chart('Local cache fraction by warehouse (24h)',
+                                       [(r.get('warehouse'), r.get('weighted_local_cache_percent'))
+                                        for r in cache], '%')
+        storage_rows = db.get('table_storage', {}).get('rows', [])
+        retained_graph = render_bar_chart('Retained storage for 5 largest total-storage records', [
+            ('.'.join(str(row.get(key) or '?') for key in ('database', 'schema', 'table')),
+             sum(float(row.get(key) or 0) for key in
+                 ('time_travel_bytes', 'failsafe_bytes', 'retained_for_clone_bytes')) / (1024 ** 3))
+            for row in storage_rows[:5]
+        ], 'GiB')
         return (
             (render_bar_chart('Warehouse credits (24h, top 5)', credits, 'credits') or
              '<div class="chart-empty"><strong>Warehouse credits</strong><p>No credit data collected for the last 24 hours.</p></div>') +
             (render_bar_chart('Longest query execution (24h, top 5)', queries, 'sec') or
-             '<div class="chart-empty"><strong>Longest queries</strong><p>No query execution data collected for the last 24 hours.</p></div>')
+             '<div class="chart-empty"><strong>Longest queries</strong><p>No query execution data collected for the last 24 hours.</p></div>') +
+            cache_graph + retained_graph
         )
     if db.get('type') == 'sqlserver':
         storage = db.get('storage', {})
@@ -1377,6 +1591,7 @@ def generate_html_dashboard(all_metrics, config, *, setup_html='', setup_script=
         .db-type.snowflake {{ background: #dbeafe; color: #0369a1; }}
         .db-type.postgresql {{ background: #dbeafe; color: #075985; }}
         .db-type.nslookup {{ background: #dcfce7; color: #166534; }}
+        .db-type.docker, .db-type.kubernetes {{ background: #dbeafe; color: #1e40af; }}
         .metric {{ display: flex; justify-content: space-between; gap: 12px; padding: 10px 0; border-bottom: 1px solid #edf1f7; }}
         .metric-label {{ color: #607087; font-size: 13px; }}
         .metric-value {{ font-weight: 700; color: #203450; text-align: right; overflow-wrap: anywhere; }}
@@ -1417,6 +1632,8 @@ def generate_html_dashboard(all_metrics, config, *, setup_html='', setup_script=
                     <option value="snowflake">Snowflake</option>
                     <option value="postgresql">PostgreSQL</option>
                     <option value="nslookup">DNS</option>
+                    <option value="docker">Docker</option>
+                    <option value="kubernetes">Kubernetes</option>
                 </select>
             </div>
         </div>
@@ -1529,6 +1746,20 @@ def generate_html_dashboard(all_metrics, config, *, setup_html='', setup_script=
                         <span class="metric-value {'status-success' if lag < 60 else 'status-warning'}">{lag} sec</span>
                     </div>
 """
+                elif db_type == 'docker':
+                    containers = db.get('containers', [])
+                    running = sum(item.get('state') == 'running' for item in containers)
+                    html += f"""
+                    <div class="metric"><span class="metric-label">Running containers</span>
+                        <span class="metric-value">{running} / {len(containers)}</span></div>
+"""
+                elif db_type == 'kubernetes':
+                    pods = db.get('pods', [])
+                    running = sum(item.get('phase') == 'Running' for item in pods)
+                    html += f"""
+                    <div class="metric"><span class="metric-label">Running pods</span>
+                        <span class="metric-value">{running} / {len(pods)}</span></div>
+"""
                 
                 # NSLookup metrics
                 elif db_type == 'nslookup':
@@ -1594,16 +1825,26 @@ def generate_html_dashboard(all_metrics, config, *, setup_html='', setup_script=
 """
             validation = db.get('live_validation')
             if validation:
-                optional = [validation.get(key) for key in ('query_store', 'warehouse_metadata', 'credit_trend', 'clustering')
-                            if key in validation]
+                optional = [value for key, value in validation.items()
+                            if key not in ('checked_at_utc', 'connection', 'core_metrics', 'error')
+                            and not key.endswith('_detail')]
                 label = ('Failed' if validation['core_metrics'] == 'Failed' else
                          'Partial' if any(value != 'SUCCESS' for value in optional) else 'Passed')
+                issues = [(key, value) for key, value in validation.items()
+                          if key not in ('checked_at_utc', 'connection', 'core_metrics', 'error')
+                          and not key.endswith('_detail') and value != 'SUCCESS']
                 html += f"""
                     <div class="metric">
                         <span class="metric-label">Live validation</span>
                         <span class="metric-value {'status-success' if label == 'Passed' else 'status-warning'}">{label}</span>
                     </div>
 """
+                if issues:
+                    html += '<div class="chart-empty"><strong>Unavailable checks</strong>' + ''.join(
+                        f'<p>{escape(key.replace("_", " ").title())}: {escape(str(value))} — '
+                        f'{escape(str(validation.get(key + "_detail", "See monitor details.")))}</p>'
+                        for key, value in issues
+                    ) + '</div>'
             snapshot_graphs = render_snapshot_graphs(db)
             html += snapshot_graphs
             html += """
@@ -1611,6 +1852,17 @@ def generate_html_dashboard(all_metrics, config, *, setup_html='', setup_script=
                 </div>
 """
             detail_sections = []
+            if db_type in ('sqlserver', 'snowflake', 'postgresql', 'docker', 'kubernetes'):
+                if db_type in ('docker', 'kubernetes'):
+                    container_content = (render_findings(ordered_findings) if findings else
+                        '<p class="detail-empty">No flagged container states were observed; this is not a full health check.</p>')
+                    if status == 'ERROR':
+                        container_content = '<p class="detail-empty">Container diagnostics unavailable because collection failed.</p>'
+                    detail_sections.append(
+                        '<section class="detail-section"><h3>Performance findings and next steps</h3>' +
+                        container_content +
+                        '</section>'
+                    )
             if db_type in ('sqlserver', 'snowflake', 'postgresql'):
                 graph_content = (f'<div class="graph-grid">{snapshot_graphs}</div>' if status == 'SUCCESS' else
                                  '<p class="detail-empty">Graphs are unavailable because collection failed. '

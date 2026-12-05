@@ -276,6 +276,98 @@ class SQLDiscoveryTests(unittest.TestCase):
 
 
 class PerformanceDiagnosticsTests(unittest.TestCase):
+    def test_snowflake_extended_checks_are_independent_and_show_partial_reason(self):
+        cursor = MagicMock()
+        cursor.fetchall.side_effect = [
+            [('DB', 'PUBLIC', 'T', 'NO', False, 2, 4, 6, 8, 9.0)],
+            RuntimeError('replication permission denied'),
+            [('WH', 3, 1000, 40.0)],
+            [('POOL', 'ACTIVE', 1, 2, 1, 0, 1, 'CPU_X64_S')],
+            [('SVC', 'READY', 'DB', 'PUBLIC', 'POOL', 1, 1)],
+        ]
+        def execute(query):
+            if query.startswith('SHOW COMPUTE'):
+                cursor.description = [(x,) for x in ('name', 'state', 'min_nodes', 'max_nodes',
+                    'active_nodes', 'idle_nodes', 'target_nodes', 'instance_family')]
+            elif query.startswith('SHOW SERVICES'):
+                cursor.description = [(x,) for x in ('name', 'status', 'database_name',
+                    'schema_name', 'compute_pool', 'current_instances', 'target_instances')]
+        cursor.execute.side_effect = execute
+        monitor = dashboard.SnowflakeMonitor({'name': 'SF', 'type': 'snowflake'}, {})
+        metrics = {'name': 'SF', 'type': 'snowflake', 'status': 'SUCCESS'}
+        monitor._collect_extended_diagnostics(cursor, metrics)
+        monitor._validation(metrics, True)
+        self.assertEqual(metrics['table_storage']['rows'][0]['failsafe_bytes'], 6)
+        self.assertEqual(metrics['cache_analysis']['rows'][0]['weighted_local_cache_percent'], 40.0)
+        self.assertEqual(metrics['snowpark_services']['rows'][0]['name'], 'SVC')
+        self.assertEqual(metrics['replication_history']['status'], 'NOT_AVAILABLE')
+        html = dashboard.generate_html_dashboard([{'name': 'Dev', 'databases': [metrics]}], {})
+        self.assertIn('Replication History: NOT_AVAILABLE', html)
+        self.assertIn('replication permission denied', html)
+        self.assertIn('Local cache fraction by warehouse (24h)', html)
+
+    def test_retained_storage_finding_is_not_called_a_churn_rate(self):
+        sf = {'type': 'snowflake', 'status': 'SUCCESS', 'table_storage': {
+            'rows': [{'retained_to_active_ratio': 2, 'time_travel_bytes': 1024 ** 3,
+                      'failsafe_bytes': 0, 'retained_for_clone_bytes': 0}]}}
+        findings = dashboard.performance_findings(sf, {})
+        self.assertEqual(len(findings), 1)
+        self.assertIn('not a measured churn rate', findings[0]['next_steps'])
+
+    def test_low_cache_requires_a_meaningful_scan_sample(self):
+        row = {'warehouse': 'WH', 'queries_scanning_data': 5,
+               'bytes_scanned': 1024 ** 3, 'weighted_local_cache_percent': 19}
+        sf = {'type': 'snowflake', 'status': 'SUCCESS', 'cache_analysis': {'rows': [row]}}
+        findings = dashboard.performance_findings(sf, {})
+        self.assertIn('not a fault', findings[0]['next_steps'])
+        row['queries_scanning_data'] = 4
+        self.assertEqual(dashboard.performance_findings(sf, {}), [])
+
+    def test_container_collectors_use_current_context_and_report_failures(self):
+        docker = SimpleNamespace(stdout='{"Names":"worker","Image":"app","State":"exited","Status":"Exited (1)"}\n')
+        pod = {'items': [{'metadata': {'name': 'p', 'namespace': 'ns'},
+                          'status': {'phase': 'Running', 'containerStatuses': [
+                              {'name': 'web', 'ready': False, 'restartCount': 3,
+                               'state': {'waiting': {'reason': 'CrashLoopBackOff'}}}]}}]}
+        kubernetes = SimpleNamespace(stdout=dashboard.json.dumps(pod))
+        docker_usage = SimpleNamespace(stdout='{"Name":"worker","CPUPerc":"1.0%","MemUsage":"2MiB / 1GiB","MemPerc":"0.2%"}')
+        kubernetes_usage = SimpleNamespace(stdout='ns p 10m 20Mi\n')
+        with patch.object(dashboard.subprocess, 'run',
+                          side_effect=[docker, docker_usage, kubernetes, kubernetes_usage]) as run:
+            d = dashboard.ContainerMonitor({'name': 'D', 'type': 'docker'}, {}).collect_metrics()
+            k = dashboard.ContainerMonitor({'name': 'K', 'type': 'kubernetes'}, {}).collect_metrics()
+        self.assertEqual(d['containers'][0]['name'], 'worker')
+        self.assertEqual(k['pods'][0]['containers'][0]['restart_count'], 3)
+        self.assertEqual(dashboard.performance_findings(k, {})[0]['severity'], 'Warning')
+        self.assertEqual(run.call_args_list[0].args[0][0:2], ['docker', 'ps'])
+        self.assertIn('--all-namespaces', run.call_args_list[2].args[0])
+        self.assertEqual(d['resources']['rows'][0]['cpu'], '1.0%')
+        self.assertEqual(k['resources']['rows'][0]['memory'], '20Mi')
+        with patch.object(dashboard.subprocess, 'run', side_effect=FileNotFoundError('missing kubectl')):
+            result = dashboard.ContainerMonitor({'name': 'K', 'type': 'kubernetes'}, {}).collect_metrics()
+        self.assertEqual(result['status'], 'ERROR')
+        self.assertIn('missing kubectl', result['error'])
+
+    def test_missing_resource_metrics_does_not_hide_container_state(self):
+        pod = SimpleNamespace(stdout='{"items": []}')
+        with patch.object(dashboard.subprocess, 'run',
+                          side_effect=[pod, FileNotFoundError('metrics unavailable')]):
+            result = dashboard.ContainerMonitor({'name': 'K', 'type': 'kubernetes'}, {}).collect_metrics()
+        self.assertEqual(result['status'], 'SUCCESS')
+        self.assertEqual(result['resources']['status'], 'NOT_AVAILABLE')
+        self.assertIn('metrics unavailable', result['resources']['reason'])
+        self.assertIn('Metrics Server', dashboard.performance_findings(result, {})[0]['next_steps'])
+
+    def test_failed_replication_and_service_capacity_are_not_silent(self):
+        sf = {'type': 'snowflake', 'status': 'SUCCESS',
+              'replication_history': {'rows': [{'group': 'G', 'phase': 'FAILED'}]},
+              'snowpark_services': {'rows': [{'name': 'S', 'current_instances': 1,
+                                              'target_instances': 2}]}}
+        findings = dashboard.performance_findings(sf, {})
+        self.assertEqual([x['severity'] for x in findings], ['Warning', 'Warning'])
+        self.assertIn('replication', findings[0]['observation'])
+        self.assertIn('normal scaling transition', findings[1]['next_steps'])
+
     def test_slow_query_findings_use_configured_thresholds_and_query_ids(self):
         sql = {'type': 'sqlserver', 'status': 'SUCCESS', 'query_store': {
             'status': 'SUCCESS', 'queries': [
