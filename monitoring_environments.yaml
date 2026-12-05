@@ -225,6 +225,7 @@ thresholds:
     # Query performance
     cpu_ms_warning: 1000  # milliseconds
     cpu_ms_critical: 10000  # milliseconds
+    query_store_avg_duration_warning_ms: 1000  # average per execution in last 24h
     
     # Index health
     index_fragmentation_warning: 10  # percentage
@@ -242,6 +243,7 @@ thresholds:
     # Queue time
     queue_time_warning_sec: 60  # seconds
     queue_time_critical_sec: 300  # seconds
+    query_execution_warning_sec: 60  # seconds, among the 10 longest sampled queries
     
   postgresql:
     # Connection thresholds

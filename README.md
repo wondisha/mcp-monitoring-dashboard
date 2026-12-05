@@ -134,6 +134,16 @@ observations, thresholds, suggested investigation steps, and collected details.
 These are investigation leads, not confirmed root causes. They use the SQL Server
 blocked-session and page-life thresholds, PostgreSQL connection, cache and long-query
 thresholds, and Snowflake spill and queue thresholds in the YAML configuration.
+Cards highlight the highest-severity finding; open one for evidence and suggested
+next steps. Snowflake query-duration findings use `query_execution_warning_sec`
+(default 60 seconds) and only the 10 longest sampled queries; SQL Server Query Store
+uses `query_store_avg_duration_warning_ms` (default 1000 ms) across the top 10 plans
+ranked by total duration. Findings are based on the last 24 hours, not necessarily
+current activity. Credit usage uses `credit_daily_max`, and replica-time findings
+must be checked against primary write activity because an idle primary can cause
+the replay timestamp to age. Optional diagnostic failures also include guidance.
+Validate any proposed change against workload, permissions, risk and cost; the
+dashboard never applies fixes.
 Missing measurements are not treated as healthy; a collection error makes diagnosis
 unavailable. The report is a snapshot, not continuous monitoring.
 

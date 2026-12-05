@@ -1067,6 +1067,25 @@ def performance_findings(db, thresholds):
             add('Warning', f'Page life expectancy is {ple} seconds (threshold: {minimum}).',
                 'Compare memory pressure and read workload over time; inspect high-read queries and '
                 'execution plans before changing memory or indexes.')
+        store = db.get('query_store', {})
+        if store.get('status') == 'SUCCESS':
+            warning = limits.get('query_store_avg_duration_warning_ms', 1000)
+            slow = [q for q in store.get('queries', [])
+                    if q.get('avg_duration_ms') is not None and q['avg_duration_ms'] >= warning]
+            if slow:
+                longest = max(slow, key=lambda q: q['avg_duration_ms'])
+                add('Warning',
+                    f"Query Store shows {len(slow)} query plan(s) averaging at least {warning} ms; "
+                    f"query {longest.get('query_id', 'unknown')}, plan {longest.get('plan_id', 'unknown')} "
+                    f"averaged {longest['avg_duration_ms']} ms in the last 24 hours.",
+                    'Inspect that query and plan in Query Store; compare duration, CPU and logical reads '
+                    'with earlier intervals and other plans. Review indexes, statistics and parameter '
+                    'sensitivity before testing a change; do not force a plan without validation.')
+        elif store.get('status') in ('DISABLED', 'NOT_AVAILABLE'):
+            add('Info', f"Query Store diagnostics are {store['status'].replace('_', ' ').lower()}.",
+                'Check the Query Store status and its reported reason in the details. Verify SQL Server '
+                'version and monitoring permissions; if disabled, review the impact and approval '
+                'requirements before enabling it.')
     elif kind == 'postgresql':
         usage = db.get('connections', {}).get('usage_pct')
         warning = limits.get('connections_warning_pct', 80)
@@ -1089,6 +1108,16 @@ def performance_findings(db, thresholds):
                 f'{len(queries)} long-running queries shown for the current database (maximum 10).',
                 'Inspect duration, wait event and blocking PIDs; review the query plan and transaction '
                 'owner before cancelling a query or terminating a session.')
+        lag = db.get('replication', {}).get('lag_seconds')
+        warning = limits.get('replication_lag_warning_sec', 60)
+        critical = limits.get('replication_lag_critical_sec', 300)
+        if lag is not None and lag >= warning:
+            add('Critical' if lag >= critical else 'Warning',
+                f'Replica time since last replayed transaction is {lag} seconds '
+                f'(warning: {warning}, critical: {critical}).',
+                'Check write activity on the primary first: this timestamp can age when the primary '
+                'is idle. If writes are active, inspect replication transport, replay and long-running '
+                'queries on the replica before taking corrective action.')
     elif kind == 'snowflake':
         spill = db.get('spill', {})
         local = spill.get('local_gb')
@@ -1114,6 +1143,25 @@ def performance_findings(db, thresholds):
                 f'maximum {max_queue:g} seconds.',
                 'Inspect warehouse concurrency and query history; consider workload isolation or '
                 'scaling the warehouse after reviewing cost.')
+        slow_limit = limits.get('query_execution_warning_sec', 60)
+        slow = [q for q in queries if q.get('execution_ms') is not None
+                and q['execution_ms'] >= slow_limit * 1000]
+        if slow:
+            longest = max(slow, key=lambda q: q['execution_ms'])
+            add('Warning',
+                f"{len(slow)} of the 10 longest sampled queries ran for at least {slow_limit} seconds; "
+                f"query {longest.get('query_id', 'unknown')} on warehouse "
+                f"{longest.get('warehouse') or 'unknown'} took {longest['execution_ms'] / 1000:g} seconds.",
+                'Open the query ID in Snowflake Query History and review the Query Profile for expensive '
+                'joins, partition pruning and spill. Tune the query first; compare a larger warehouse '
+                'against its additional credit cost before changing size.')
+        credits = db.get('credits')
+        credit_limit = limits.get('credit_daily_max', 100)
+        if credits and sum(credits.values()) >= credit_limit:
+            add('Warning', f"Warehouse credits in the last 24 hours total {sum(credits.values()):.2f} "
+                f"(threshold: {credit_limit}).",
+                'Review the highest-consuming warehouses, idle time, auto-suspend and workload '
+                'schedule; compare changes with performance requirements before resizing.')
         candidates = [table for table in db.get('clustering', {}).get('tables', [])
                       if table.get('size_gb', 0) >= 10 and table.get('clustering_key') == 'None']
         if candidates:
@@ -1127,7 +1175,33 @@ def performance_findings(db, thresholds):
             add('Info', f'{len(costly_tables)} table(s) used automatic-clustering credits in the last 7 days.',
                 'Review clustering history and query profiles to confirm the pruning benefit justifies '
                 'reclustering cost; adjust the clustering key only after measuring representative queries.')
+        for key, name, guidance in (
+                ('warehouse_metadata_check', 'Warehouse metadata',
+                 'Check the SHOW WAREHOUSES error and the monitoring role’s warehouse visibility.'),
+                ('clustering', 'Clustering diagnostics',
+                 'Check the reported reason, current database and access to the relevant ACCOUNT_USAGE views.'),
+                ('credit_trend_check', 'Credit trend',
+                 'Check the reported error and access to warehouse metering history.')):
+            result = db.get(key, {})
+            if result.get('status') == 'NOT_AVAILABLE':
+                add('Info', f'{name} is unavailable.', guidance + ' Refresh after resolving the issue.')
     return findings
+
+
+def render_findings(findings):
+    """Render evidence and advisory next steps without treating them as confirmed causes."""
+    items = []
+    for finding in findings:
+        severity = finding['severity']
+        style = severity.lower() if severity in ('Critical', 'Warning', 'Info') else 'info'
+        items.append(
+            f'<li class="finding finding-{style}">'
+            f'<span class="finding-level">{escape(severity)}</span>'
+            f'<p class="finding-observation">{escape(str(finding["observation"]))}</p>'
+            f'<p class="finding-action"><strong>Suggested next steps:</strong> '
+            f'{escape(str(finding["next_steps"]))}</p></li>'
+        )
+    return '<ul class="finding-list">' + ''.join(items) + '</ul>'
 
 
 def render_line_chart(title, points, value_key, unit):
@@ -1243,18 +1317,20 @@ def generate_html_dashboard(all_metrics, config, *, setup_html='', setup_script=
     <title>Multi-Environment Monitoring Dashboard</title>
     <style>
         * {{ margin: 0; padding: 0; box-sizing: border-box; }}
-        body {{ font-family: 'Segoe UI', system-ui, sans-serif; color: #17243b; background: #f3f6fb; padding: 28px 20px; }}
+        body {{ font-family: 'Segoe UI', system-ui, sans-serif; color: #17243b; background: #edf4ff; background-image: radial-gradient(circle at 90% 0%, #d7efff 0, transparent 35%), radial-gradient(circle at 0% 40%, #ece3ff 0, transparent 34%); padding: 28px 20px; }}
         .container {{ max-width: 1480px; margin: 0 auto; }}
-        .header {{ background: linear-gradient(115deg, #111e37, #253b67); color: #fff; padding: 30px 32px; border-radius: 18px; margin-bottom: 20px; box-shadow: 0 12px 30px #1828461a; }}
+        .header {{ background: linear-gradient(115deg, #17336a, #463787 55%, #12647c); color: #fff; padding: 30px 32px; border-radius: 18px; margin-bottom: 20px; box-shadow: 0 12px 30px #283a802e; }}
         .eyebrow {{ color: #a9c5fc; font-size: 11px; font-weight: 700; letter-spacing: .13em; text-transform: uppercase; }}
         .header h1 {{ color: white; font-size: clamp(24px, 3vw, 32px); line-height: 1.2; margin: 9px 0; }}
         .timestamp {{ color: #c4d2ec; font-size: 13px; }}
         .env-section {{ margin: 26px 0; }}
         .env-title {{ font-size: 20px; color: #1c2b43; margin: 0 0 14px; font-weight: 700; }}
         .db-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 470px), 1fr)); gap: 18px; align-items: start; }}
-        .db-card {{ background: #fff; border: 1px solid #dde5f1; border-top: 4px solid #5478e8; border-radius: 14px; padding: 22px; box-shadow: 0 6px 20px #1d32550b; cursor: pointer; min-width: 0; }}
+        .db-card {{ background: #fff; border: 1px solid #d6e0f2; border-top: 4px solid #526ee7; border-radius: 14px; padding: 22px; box-shadow: 0 8px 24px #4e5e9d14; cursor: pointer; min-width: 0; }}
         .db-card:hover {{ box-shadow: 0 12px 28px #1d32551a; }}
         .db-card.error {{ border-top-color: #dc5364; }}
+        .db-card.attention-critical {{ border-top-color: #c62943; }}
+        .db-card.attention-warning {{ border-top-color: #b65b00; }}
         .db-name {{ font-size: 20px; font-weight: 700; color: #17243b; margin-bottom: 10px; }}
         .db-details-trigger {{ display: block; border: 0; padding: 0; background: none; color: #17243b; text-align: left; font: inherit; cursor: pointer; }}
         .db-details-trigger:hover {{ color: #3156bb; text-decoration: underline; }}
@@ -1295,7 +1371,7 @@ def generate_html_dashboard(all_metrics, config, *, setup_html='', setup_script=
         .bar-row {{ display: grid; grid-template-columns: minmax(70px, 1fr) 2fr auto; align-items: center; gap: 8px; font-size: 12px; margin: 9px 0; }}
         .bar-label {{ overflow-wrap: anywhere; }}
         .bar-track {{ height: 10px; background: #e3eaf5; border-radius: 5px; }}
-        .bar-fill {{ display: block; height: 100%; background: #5272d9; border-radius: 5px; }}
+        .bar-fill {{ display: block; height: 100%; background: linear-gradient(90deg, #6263db, #16849d); border-radius: 5px; }}
         .db-type {{ display: inline-block; padding: 3px 10px; border-radius: 12px; font-size: 11px; font-weight: bold; margin-bottom: 10px; }}
         .db-type.sqlserver {{ background: #dbeafe; color: #1e40af; }}
         .db-type.snowflake {{ background: #dbeafe; color: #0369a1; }}
@@ -1310,6 +1386,19 @@ def generate_html_dashboard(all_metrics, config, *, setup_html='', setup_script=
         .badge {{ display: inline-block; padding: 3px 8px; border-radius: 4px; font-size: 11px; font-weight: bold; }}
         .badge-success {{ background: #d1fae5; color: #065f46; }}
         .badge-error {{ background: #fee2e2; color: #991b1b; }}
+        .finding-list {{ list-style: none; display: grid; gap: 12px; }}
+        .finding {{ border: 1px solid #d5e0f2; border-left: 4px solid #3c65bb; background: #f3f7ff; border-radius: 10px; padding: 14px 16px; }}
+        .finding-critical {{ border-color: #ecc4cd; border-left-color: #b42340; background: #fff2f4; }}
+        .finding-warning {{ border-color: #efd6ab; border-left-color: #a95300; background: #fff8eb; }}
+        .finding-info {{ border-color: #c5d9ef; border-left-color: #2862a2; background: #f0f7ff; }}
+        .finding-level {{ display: inline-block; font-size: 11px; font-weight: 800; text-transform: uppercase; letter-spacing: .04em; color: #24599b; }}
+        .finding-critical .finding-level {{ color: #a21d38; }}
+        .finding-warning .finding-level {{ color: #884300; }}
+        .finding-observation {{ margin: 6px 0; font-size: 14px; font-weight: 700; line-height: 1.5; }}
+        .finding-action {{ font-size: 13px; line-height: 1.55; color: #33465f; }}
+        .finding-preview {{ margin-top: 14px; padding: 12px 14px; background: #fff8eb; border-left: 4px solid #a95300; border-radius: 8px; font-size: 13px; line-height: 1.45; color: #603305; }}
+        .finding-preview.critical {{ background: #fff2f4; border-left-color: #b42340; color: #8c2036; }}
+        .finding-preview.info {{ background: #f0f7ff; border-left-color: #2862a2; color: #204f82; }}
         .refresh-info {{ text-align: center; color: #64748b; margin: 24px 0; font-size: 13px; }}
         @media (max-width: 600px) {{ body {{ padding: 12px; }} .header {{ padding: 22px; }} dialog {{ padding: 18px; }} .bar-row {{ grid-template-columns: 1fr; gap: 4px; }} }}
     </style>
@@ -1355,7 +1444,11 @@ def generate_html_dashboard(all_metrics, config, *, setup_html='', setup_script=
             dialog_id = f'database-details-{env_index}-{db_index}'
             findings = performance_findings(db, config.get('thresholds', {}))
             
+            severity_order = {'Critical': 0, 'Warning': 1, 'Info': 2}
+            ordered_findings = sorted(findings, key=lambda item: severity_order.get(item['severity'], 3))
             card_class = 'db-card error' if status == 'ERROR' else 'db-card'
+            if status != 'ERROR' and ordered_findings and ordered_findings[0]['severity'] in ('Critical', 'Warning'):
+                card_class += ' attention-' + ordered_findings[0]['severity'].lower()
             
             html += f"""
                 <div class="{card_class}" data-db-type="{safe_db_type}" data-dialog="{dialog_id}">
@@ -1490,10 +1583,13 @@ def generate_html_dashboard(all_metrics, config, *, setup_html='', setup_script=
 """
             
             if findings:
+                first = ordered_findings[0]
+                finding_style = first['severity'].lower() if first['severity'] in ('Critical', 'Warning', 'Info') else 'info'
                 html += f"""
-                    <div class="metric">
-                        <span class="metric-label">Performance findings</span>
-                        <span class="metric-value status-warning">{len(findings)}</span>
+                    <div class="finding-preview {finding_style}">
+                        <strong>{escape(first['severity'])} · {len(findings)} performance finding{'s' if len(findings) != 1 else ''}</strong>
+                        <div>{escape(str(first['observation']))}</div>
+                        <div>Open details for suggested next steps.</div>
                     </div>
 """
             validation = db.get('live_validation')
@@ -1524,6 +1620,20 @@ def generate_html_dashboard(all_metrics, config, *, setup_html='', setup_script=
                     '<p class="section-note">Based on the latest collected data. '
                     'Snowflake account history can be delayed.</p>'
                     f'{graph_content}</section>'
+                )
+                if status == 'SUCCESS':
+                    content = (render_findings(ordered_findings) if findings else
+                               '<p class="detail-empty">No configured performance signals triggered '
+                               'in the collected metrics. This does not guarantee healthy performance.</p>')
+                else:
+                    content = ('<p class="detail-empty">Performance diagnosis unavailable because collection failed. '
+                               'Check the error, connection settings, network access and monitoring permissions, '
+                               'then refresh. Do not change database settings without confirming the cause.</p>')
+                detail_sections.append(
+                    '<section class="detail-section"><h3>Performance findings and next steps</h3>'
+                    '<p class="section-note">Investigation leads, not confirmed root causes. '
+                    'Review the evidence before making changes.</p>'
+                    f'{content}</section>'
                 )
             if db_type == 'snowflake' and status == 'SUCCESS':
                 charts = ''.join((
@@ -1566,17 +1676,6 @@ def generate_html_dashboard(all_metrics, config, *, setup_html='', setup_script=
                            f'<p class="detail-empty">{escape(str(reason))}</p>')
                 detail_sections.append(
                     '<section class="detail-section"><h3>24-hour performance graphs</h3>'
-                    f'{content}</section>'
-                )
-            if db_type in ('sqlserver', 'snowflake', 'postgresql'):
-                if status == 'SUCCESS':
-                    content = (render_detail_value(findings) if findings else
-                               '<p class="detail-empty">No configured performance signals triggered '
-                               'in the collected metrics. This does not guarantee healthy performance.</p>')
-                else:
-                    content = '<p class="detail-empty">Performance diagnosis unavailable because collection failed.</p>'
-                detail_sections.append(
-                    '<section class="detail-section"><h3>Performance findings and next steps</h3>'
                     f'{content}</section>'
                 )
             for key, value in db.items():
