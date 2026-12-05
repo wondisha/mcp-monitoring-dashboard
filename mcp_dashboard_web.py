@@ -181,10 +181,10 @@ def collect_snowflake_metrics():
     
     try:
         conn = snowflake.connector.connect(
-            user=SNOWFLAKE_USER,
-            password=SNOWFLAKE_PASSWORD,
-            account=SNOWFLAKE_ACCOUNT,
-            warehouse=SNOWFLAKE_WAREHOUSE
+            user=SNOWFLAKE_USER ='wondi',
+            password=SNOWFLAKE_PASSWORD 'Edno@16132026gabi',
+            account=SNOWFLAKE_ACCOUNT= 'UCNMZXT-FZ98137',
+            warehouse=compute_wh
         )
         cursor = conn.cursor()
         
