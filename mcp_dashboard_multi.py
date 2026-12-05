@@ -109,7 +109,8 @@ class SQLServerMonitor(DatabaseMonitor):
             'storage': {},
             'performance': {},
             'index_health': [],
-            'top_queries': []
+            'top_queries': [],
+            'blocked_requests': []
         }
         
         conn = None
@@ -198,6 +199,19 @@ class SQLServerMonitor(DatabaseMonitor):
                         'elapsed_ms': row[3],
                         'logical_reads': row[4]
                     })
+
+            cursor.execute("""
+                SELECT TOP 10 session_id, blocking_session_id, wait_type,
+                    wait_time, total_elapsed_time
+                FROM sys.dm_exec_requests
+                WHERE database_id = DB_ID() AND blocking_session_id > 0
+                ORDER BY wait_time DESC
+            """)
+            for row in cursor.fetchall():
+                metrics['blocked_requests'].append({
+                    'session_id': row[0], 'blocking_session_id': row[1],
+                    'wait_type': row[2], 'wait_ms': row[3], 'elapsed_ms': row[4]
+                })
             
             metrics['status'] = 'SUCCESS'
             
@@ -274,7 +288,8 @@ class SnowflakeMonitor(DatabaseMonitor):
             'credits': {},
             'storage': [],
             'queries': {},
-            'spill': {}
+            'spill': {},
+            'expensive_queries': []
         }
         
         conn = None
@@ -373,6 +388,22 @@ class SnowflakeMonitor(DatabaseMonitor):
                 }
             else:
                 metrics['spill'] = {'queries_with_spill': 0, 'local_gb': 0, 'remote_gb': 0}
+
+            cursor.execute("""
+                SELECT query_id, warehouse_name, database_name, execution_status,
+                    total_elapsed_time, queued_overload_time,
+                    bytes_spilled_to_local_storage, bytes_spilled_to_remote_storage
+                FROM SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY
+                WHERE start_time >= DATEADD(HOUR, -1, CURRENT_TIMESTAMP())
+                ORDER BY total_elapsed_time DESC
+                LIMIT 10
+            """)
+            for row in cursor.fetchall():
+                metrics['expensive_queries'].append({
+                    'query_id': row[0], 'warehouse': row[1], 'database': row[2],
+                    'status': row[3], 'elapsed_ms': row[4], 'queue_ms': row[5],
+                    'local_spill_bytes': row[6], 'remote_spill_bytes': row[7]
+                })
             
             metrics['status'] = 'SUCCESS'
             
@@ -402,7 +433,7 @@ class PostgreSQLMonitor(DatabaseMonitor):
             'type': 'postgresql',
             'connections': {},
             'databases': [],
-            'cache_hit_ratio': 0,
+            'cache_hit_ratio': None,
             'long_queries': [],
             'replication': {}
         }
@@ -455,7 +486,8 @@ class PostgreSQLMonitor(DatabaseMonitor):
             """)
             row = cursor.fetchone()
             if row:
-                metrics['cache_hit_ratio'] = float(row['hit_ratio'] or 0)
+                metrics['cache_hit_ratio'] = (float(row['hit_ratio'])
+                                              if row['hit_ratio'] is not None else None)
                 metrics['database_size'] = row['size']
             
             # Long running queries
@@ -464,19 +496,24 @@ class PostgreSQLMonitor(DatabaseMonitor):
                     pid,
                     EXTRACT(EPOCH FROM (now() - query_start))::int as duration_sec,
                     state,
+                    wait_event_type, wait_event, pg_blocking_pids(pid) as blocking_pids,
                     LEFT(query, 100) as query_preview
                 FROM pg_stat_activity
                 WHERE state != 'idle'
-                  AND query_start < now() - interval '5 minutes'
+                  AND datname = current_database()
+                  AND query_start < now() - (%s * interval '1 second')
                   AND pid != pg_backend_pid()
                 ORDER BY duration_sec DESC
-                LIMIT 5
-            """)
+                LIMIT 10
+            """, (self.thresholds.get('long_query_warning_sec', 300),))
             for row in cursor.fetchall():
                 metrics['long_queries'].append({
                     'pid': row['pid'],
                     'duration_sec': row['duration_sec'],
                     'state': row['state'],
+                    'wait_event_type': row['wait_event_type'],
+                    'wait_event': row['wait_event'],
+                    'blocking_pids': row['blocking_pids'],
                     'query': row['query_preview']
                 })
             
@@ -776,6 +813,81 @@ def render_detail_value(value):
     return escape(str(value))
 
 
+def performance_findings(db, thresholds):
+    """Derive troubleshooting leads from collected snapshots, not root causes."""
+    if db.get('status') != 'SUCCESS':
+        return []
+    kind = db.get('type')
+    limits = thresholds.get(kind, {})
+    findings = []
+
+    def add(severity, observation, guidance):
+        findings.append({'severity': severity, 'observation': observation, 'next_steps': guidance})
+
+    if kind == 'sqlserver':
+        blocked = db.get('sessions', {}).get('blocked')
+        if blocked is not None and blocked > 0:
+            add('Critical' if blocked > limits.get('blocked_sessions_max', 5) else 'Warning',
+                f'{blocked} blocked sessions across the instance.',
+                'Inspect blocked request session IDs and wait types; identify the blocking transaction '
+                'and its owner before deciding whether to end it. Database-specific details may be empty '
+                'when blocking occurs in another database.')
+        ple = db.get('performance', {}).get('page_life_expectancy')
+        minimum = limits.get('page_life_expectancy_min', 300)
+        if ple is not None and ple < minimum:
+            add('Warning', f'Page life expectancy is {ple} seconds (threshold: {minimum}).',
+                'Compare memory pressure and read workload over time; inspect high-read queries and '
+                'execution plans before changing memory or indexes.')
+    elif kind == 'postgresql':
+        usage = db.get('connections', {}).get('usage_pct')
+        warning = limits.get('connections_warning_pct', 80)
+        critical = limits.get('connections_critical_pct', 95)
+        if usage is not None and usage >= warning:
+            add('Critical' if usage >= critical else 'Warning',
+                f'Connection usage is {usage}% (warning: {warning}%, critical: {critical}%).',
+                'Check active and idle sessions, connection pool limits and leaks; '
+                'review server capacity before raising max_connections.')
+        ratio = db.get('cache_hit_ratio')
+        minimum = limits.get('cache_hit_ratio_min', 90)
+        if ratio is not None and ratio < minimum:
+            add('Warning', f'Database cache hit ratio is {ratio}% (threshold: {minimum}%).',
+                'Compare disk reads and workload over time; inspect high-read queries and plans '
+                'before adjusting indexes or memory.')
+        queries = db.get('long_queries', [])
+        if queries:
+            critical = limits.get('long_query_critical_sec', 1800)
+            add('Critical' if any(q['duration_sec'] >= critical for q in queries) else 'Warning',
+                f'{len(queries)} long-running queries shown for the current database (maximum 10).',
+                'Inspect duration, wait event and blocking PIDs; review the query plan and transaction '
+                'owner before cancelling a query or terminating a session.')
+    elif kind == 'snowflake':
+        spill = db.get('spill', {})
+        local = spill.get('local_gb')
+        remote = spill.get('remote_gb')
+        local_limit = limits.get('local_spill_gb_warning', 1.0)
+        remote_limit = limits.get('remote_spill_gb_critical', 0.1)
+        if ((local is not None and local >= local_limit) or
+                (remote is not None and remote >= remote_limit)):
+            add('Critical' if remote is not None and remote >= remote_limit else 'Warning',
+                f'Last-hour spill: {local} GB local, {remote} GB remote '
+                f'(thresholds: {local_limit} GB local, {remote_limit} GB remote).',
+                'Use query IDs in Snowflake Query History to inspect profiles, joins and data volume; '
+                'consider query tuning or a larger warehouse after checking cost.')
+        queries = db.get('expensive_queries', [])
+        queue_limit = limits.get('queue_time_warning_sec', 60)
+        critical = limits.get('queue_time_critical_sec', 300)
+        queued = [q for q in queries if q.get('queue_ms') is not None
+                  and q['queue_ms'] >= queue_limit * 1000]
+        if queued:
+            max_queue = max(q['queue_ms'] for q in queued) / 1000
+            add('Critical' if max_queue >= critical else 'Warning',
+                f'{len(queued)} of the 10 longest queries queued for at least {queue_limit} seconds; '
+                f'maximum {max_queue:g} seconds.',
+                'Inspect warehouse concurrency and query history; consider workload isolation or '
+                'scaling the warehouse after reviewing cost.')
+    return findings
+
+
 def generate_html_dashboard(all_metrics, config, *, setup_html='', setup_script=''):
     """Generate multi-environment HTML dashboard"""
     timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
@@ -874,6 +986,7 @@ def generate_html_dashboard(all_metrics, config, *, setup_html='', setup_script=
             safe_db_type = escape(db_type, quote=True)
             status = escape(str(db.get('status', 'UNKNOWN')))
             dialog_id = f'database-details-{env_index}-{db_index}'
+            findings = performance_findings(db, config.get('thresholds', {}))
             
             card_class = 'db-card error' if status == 'ERROR' else 'db-card'
             
@@ -936,6 +1049,8 @@ def generate_html_dashboard(all_metrics, config, *, setup_html='', setup_script=
                 # PostgreSQL metrics
                 elif db_type == 'postgresql' and 'connections' in db:
                     conn = db['connections']
+                    ratio = db.get('cache_hit_ratio')
+                    ratio_text = f'{ratio}%' if ratio is not None else 'Not available'
                     html += f"""
                     <div class="metric">
                         <span class="metric-label">Connections</span>
@@ -943,7 +1058,7 @@ def generate_html_dashboard(all_metrics, config, *, setup_html='', setup_script=
                     </div>
                     <div class="metric">
                         <span class="metric-label">Cache Hit Ratio</span>
-                        <span class="metric-value status-success">{db.get('cache_hit_ratio', 0)}%</span>
+                        <span class="metric-value">{escape(ratio_text)}</span>
                     </div>
 """
                     if 'replication' in db and 'lag_seconds' in db['replication']:
@@ -1007,11 +1122,29 @@ def generate_html_dashboard(all_metrics, config, *, setup_html='', setup_script=
                     </div>
 """
             
+            if findings:
+                html += f"""
+                    <div class="metric">
+                        <span class="metric-label">Performance findings</span>
+                        <span class="metric-value status-warning">{len(findings)}</span>
+                    </div>
+"""
             html += """
                     <div class="view-details" aria-hidden="true">View details →</div>
                 </div>
 """
             detail_sections = []
+            if db_type in ('sqlserver', 'snowflake', 'postgresql'):
+                if status == 'SUCCESS':
+                    content = (render_detail_value(findings) if findings else
+                               '<p class="detail-empty">No configured performance signals triggered '
+                               'in the collected metrics. This does not guarantee healthy performance.</p>')
+                else:
+                    content = '<p class="detail-empty">Performance diagnosis unavailable because collection failed.</p>'
+                detail_sections.append(
+                    '<section class="detail-section"><h3>Performance findings and next steps</h3>'
+                    f'{content}</section>'
+                )
             for key, value in db.items():
                 if key in ('name', 'type', 'status'):
                     continue
