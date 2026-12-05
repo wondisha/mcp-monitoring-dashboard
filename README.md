@@ -285,6 +285,81 @@ outside the app's control.
 
 For scheduled execution, keep the working directory stable and ensure the service account can write the output file and log directory.
 
+### Snowflake production collection (Windows, SQL Server and Teams)
+
+The separate `snowflake_production_monitor.py` is an initial scheduled-collection
+component, not yet a full enterprise platform or a replacement for the interactive
+dashboard. It collects each configured Snowflake target once per invocation,
+stores aggregate snapshots and validation statuses in SQL Server, and sends
+failure, partial-check and recovery notifications to a Teams workflow webhook.
+The existing dashboard does **not** yet read the stored history.
+
+1. On a dedicated Windows server, install Python, the packages in
+   `requirements_monitoring.txt`, and ODBC Driver 17 for SQL Server. Use a
+   dedicated Windows service account for the scheduled task and restrict access
+   to its files and logs.
+2. Create a dedicated SQL Server monitoring database and run
+   `snowflake_monitoring_schema.sql` once as a database administrator. Grant the
+   task identity `SELECT`, `INSERT` and `DELETE` on
+   `dbo.SnowflakeMonitorHistory`, and `SELECT`, `INSERT` and `UPDATE` on
+   `dbo.SnowflakeMonitorAlertState`. The task uses Windows authentication,
+   encrypted SQL connections with certificate verification, and a session-owned
+   application lock to prevent overlapping runs in that database. The SQL
+   Server certificate must match the configured server name and be trusted.
+3. Give the Snowflake monitoring identity least-privilege access to its warehouse
+   and to the `ACCOUNT_USAGE` views used by the enabled checks. If table
+   clustering is required, set an accessible current database. An unavailable
+   optional check is **PARTIAL**, not a pass. Review the existing Snowflake
+   permissions guidance above and validate grants in your account.
+4. Copy `snowflake_production.example.yaml` to a protected location outside the
+   repository and configure the SQL Server and Snowflake targets. Names are
+   stable identifiers in history and must be unique; changing one starts a new
+   alert history. The `password` must reference an environment variable.
+5. Configure a Teams/Power Automate workflow that receives an HTTP webhook and
+   posts the incoming Adaptive Card attachment to the intended channel. Supply
+   its HTTPS URL in `SNOWFLAKE_TEAMS_WEBHOOK_URL` and the Snowflake password in
+   the variable referenced by the target. Treat the signed webhook URL as a
+   credential. Have your approved secret-injection mechanism provide variables
+   to the task process; do not put their values in YAML, task arguments,
+   scripts, or logs. Environment variables can be read by processes running
+   under the same identity and are not a substitute for a secret manager.
+   The workflow endpoint must accept this collector's unauthenticated HTTPS
+   POST; validate that this meets your organization's policy. Redirects are
+   rejected.
+6. In Windows Task Scheduler, configure the service identity to run the Python
+   interpreter with arguments `snowflake_production_monitor.py --config
+   C:\\secure\\snowflake-production.yaml` every **15 minutes**, set **Start in**
+   to the repository directory, and choose **Do not start a new instance**.
+   Capture standard output and error in ACL-protected, rotated logs through your
+   approved task launcher. Verify the task actually receives its environment;
+   an interactive user's environment is not necessarily available to a
+   scheduled service account.
+7. Test a successful run, a deliberately unavailable optional check, a failed
+   connection, recovery, failed webhook delivery and SQL Server unavailability.
+   Inspect the task exit code, logs, SQL rows and Teams channel; remove test
+   conditions afterward. Alert separately on a stale
+   `MAX(collected_at_utc)` for each target using an independent scheduler or
+   monitoring system: a stopped task cannot alert on itself.
+
+History is retained for 90 days and deleted on later successful starts. It
+contains warehouse aggregates and check statuses, not query text, query IDs,
+credentials or error details. Access should still be restricted because
+warehouse names and operational data are sensitive. Query the history table by
+`target_id` and `collected_at_utc`; `metrics_json` contains the stored snapshot.
+SQL backups, retention validation and capacity planning remain the operator's
+responsibility. Snapshots contain overlapping rolling-window aggregates; use the
+latest snapshot for a period rather than summing repeated snapshots. Size the
+database for your warehouse count and verify growth before production rollout.
+
+Notifications are sent on transition to **ERROR** or **PARTIAL**, every 60
+minutes while that status continues, and on recovery to **SUCCESS**. A failed
+webhook is retried on the next run; notifications are at-least-once, so a crash
+after delivery may cause a duplicate. SQL failure prevents durable alert
+deduplication and can produce an alert on each run. A nonzero exit indicates
+partial or failed collection, persistence or delivery. If SQL Server, the
+network or the webhook is down, delivery cannot be guaranteed; use independent
+task and data-freshness monitoring. Snowflake historical views remain delayed.
+
 ## Legacy single-dashboard script
 
 `mcp_dashboard_web.py` is a SQL Server and Snowflake-only report generator retained for compatibility. It requires:

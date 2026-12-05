@@ -532,6 +532,11 @@ class SnowflakeMonitor(DatabaseMonitor):
             # Get password from environment variable
             password = self._get_password()
             
+            connection_options = {}
+            if self.config.get('production_timeouts'):
+                connection_options = {'login_timeout': 30, 'network_timeout': 60,
+                                      'socket_timeout': 30,
+                                      'session_parameters': {'STATEMENT_TIMEOUT_IN_SECONDS': 120}}
             conn = snowflake.connector.connect(
                 user=self.config['user'],
                 password=password,
@@ -539,7 +544,8 @@ class SnowflakeMonitor(DatabaseMonitor):
                 warehouse=self.config.get('warehouse'),
                 database=self.config.get('database'),
                 schema=self.config.get('schema', 'PUBLIC'),
-                role=self.config.get('role')
+                role=self.config.get('role'),
+                **connection_options
             )
             cursor = conn.cursor()
             

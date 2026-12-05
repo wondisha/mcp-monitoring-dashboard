@@ -1,0 +1,15 @@
+history:
+  server: "sql-server.example.internal"
+  database: "Monitoring"
+
+targets:
+  - type: snowflake
+    name: "production-snowflake"
+    account: "account-identifier"
+    user: "monitoring-service-user"
+    password: "${SNOWFLAKE_MONITOR_PASSWORD}"
+    warehouse: "MONITOR_WH"
+    # Optional; required for current-database table clustering diagnostics.
+    database: "APPLICATION_DB"
+    schema: "PUBLIC"
+    role: "MONITORING_ROLE"
