@@ -6,12 +6,12 @@ environments:
     name: "Development"
     enabled: true
     databases:
-      # SQL Server - Local Development
+      # SQL Server - User-provided Windows-authenticated instance
       - type: "sqlserver"
-        name: "DEV-SQL-Local"
-        server: "localhost"
-        database: "DevDB"
-        auth: "windows"  # or "sql" for SQL authentication
+        name: "DEV-SQL-WONDI"
+        server: "WONDI"
+        database: "AdminDB"
+        auth: "windows"
         # username: "dev_user"  # Required for SQL auth
         # password: "${SQL_DEV_PASSWORD}"  # Environment variable
         
