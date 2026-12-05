@@ -24,7 +24,7 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r requirements_monitoring.txt
       - name: Compile
-        run: python -m compileall -q mcp_dashboard_multi.py mcp_dashboard_web.py
+        run: python -m compileall -q mcp_dashboard_multi.py mcp_dashboard_web.py snowflake_production_monitor.py
       - name: Test
         run: python -m unittest discover -s tests -v
       - name: Validate configuration syntax
