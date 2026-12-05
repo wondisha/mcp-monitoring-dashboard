@@ -118,15 +118,29 @@ unavailable. The report is a snapshot, not continuous monitoring.
 SQL Server blocking counts and page life are instance-wide; up to 10 blocked
 requests for the connected database include session IDs, blocker IDs and wait types.
 Cached top-query CPU, elapsed time and reads are cumulative, not per-second rates.
+When Query Store is enabled, the report also shows its top 10 queries by total
+duration, plan IDs, executions, average/maximum duration, CPU, logical reads, and
+hourly execution, duration, and CPU graphs for the last 24 hours. If it is disabled, the
+dashboard reports that state rather than failing the monitor. Enable Query Store
+and grant the monitoring login the database-state permissions required for your
+SQL Server version to populate this section.
 PostgreSQL shows up to 10 long-running queries in the connected database, including
 wait events and blocking PIDs; the configured warning threshold sets the minimum
 duration. Full activity details for other users require appropriate PostgreSQL
 monitoring privileges, such as `pg_read_all_stats`. An unavailable cache ratio
 means no cache sample, not a 0% hit rate.
 
-Snowflake shows up to 10 longest queries in the last hour, with query IDs, warehouse,
-elapsed and overload queue times, and spill bytes. Queue findings only cover this
-sample; use Query History and query profiles for a complete investigation.
+Snowflake details include warehouse size, type, multi-cluster range, scaling policy,
+auto-suspend/resume, owner, 24-hour query/queue statistics, and credit consumption.
+Up to 10 longest queries in the last 24 hours include query IDs/text, execution,
+compilation and overload-queue time, scan/partition counts, and spill. The report
+graphs hourly query volume, average duration, queue time, local/remote spill, and
+credits. It also lists the 20
+largest current-database tables with row count, size, clustering key, and automatic
+clustering credits/bytes over 7 days. A large unclustered table is only a candidate
+for investigation—not a recommendation to add a key by size alone. Use query
+profiles and `SYSTEM$CLUSTERING_INFORMATION` to validate filter columns and pruning
+before changing clustering; reclustering adds cost.
 Snowflake `ACCOUNT_USAGE` views are account-wide and can be delayed, so these are
 not real-time measurements; the monitoring role needs access to those views.
 Review the corresponding database permissions and restrict report access: query

@@ -110,7 +110,11 @@ class SQLServerMonitor(DatabaseMonitor):
             'performance': {},
             'index_health': [],
             'top_queries': [],
-            'blocked_requests': []
+            'blocked_requests': [],
+            'query_store': {
+                'status': 'NOT_AVAILABLE', 'state': 'UNKNOWN',
+                'queries': [], 'trend': []
+            }
         }
         
         conn = None
@@ -212,6 +216,8 @@ class SQLServerMonitor(DatabaseMonitor):
                     'session_id': row[0], 'blocking_session_id': row[1],
                     'wait_type': row[2], 'wait_ms': row[3], 'elapsed_ms': row[4]
                 })
+
+            self._collect_query_store(cursor, metrics['query_store'])
             
             metrics['status'] = 'SUCCESS'
             
@@ -226,6 +232,81 @@ class SQLServerMonitor(DatabaseMonitor):
                 conn.close()
         
         return metrics
+
+    def _collect_query_store(self, cursor, result):
+        try:
+            cursor.execute("""
+                SELECT desired_state_desc, actual_state_desc, readonly_reason
+                FROM sys.database_query_store_options
+            """)
+            state = cursor.fetchone()
+            if not state:
+                result.update(status='NOT_AVAILABLE',
+                              reason='Query Store state could not be read.')
+                return
+            result['state'] = state[1] or state[0] or 'UNKNOWN'
+            if result['state'] == 'OFF':
+                result.update(status='DISABLED',
+                              reason='Enable Query Store in this database to collect query history.')
+                return
+            if result['state'] not in ('READ_WRITE', 'READ_ONLY'):
+                result.update(status='NOT_AVAILABLE',
+                              reason=f"Query Store is in {result['state']} state.")
+                return
+            if state[2]:
+                result['readonly_reason'] = state[2]
+
+            cursor.execute("""
+                SELECT TOP 10 q.query_id, p.plan_id, LEFT(qt.query_sql_text, 300),
+                    SUM(rs.count_executions),
+                    SUM(rs.avg_duration * rs.count_executions) /
+                        NULLIF(SUM(rs.count_executions), 0) / 1000.0,
+                    MAX(rs.max_duration) / 1000.0,
+                    SUM(rs.avg_cpu_time * rs.count_executions) /
+                        NULLIF(SUM(rs.count_executions), 0) / 1000.0,
+                    SUM(rs.avg_logical_io_reads * rs.count_executions) /
+                        NULLIF(SUM(rs.count_executions), 0)
+                FROM sys.query_store_runtime_stats rs
+                JOIN sys.query_store_plan p ON p.plan_id = rs.plan_id
+                JOIN sys.query_store_query q ON q.query_id = p.query_id
+                JOIN sys.query_store_query_text qt ON qt.query_text_id = q.query_text_id
+                JOIN sys.query_store_runtime_stats_interval i
+                    ON i.runtime_stats_interval_id = rs.runtime_stats_interval_id
+                WHERE i.start_time >= DATEADD(HOUR, -24, SYSUTCDATETIME())
+                GROUP BY q.query_id, p.plan_id, qt.query_sql_text
+                ORDER BY SUM(rs.avg_duration * rs.count_executions) DESC
+            """)
+            result['queries'] = [{
+                'query_id': row[0], 'plan_id': row[1], 'query': row[2],
+                'executions_24h': row[3], 'avg_duration_ms': round(row[4], 2) if row[4] is not None else None,
+                'max_duration_ms': round(row[5], 2) if row[5] is not None else None,
+                'avg_cpu_ms': round(row[6], 2) if row[6] is not None else None,
+                'avg_logical_reads': round(row[7], 2) if row[7] is not None else None
+            } for row in cursor.fetchall()]
+
+            cursor.execute("""
+                SELECT DATEADD(HOUR, DATEDIFF(HOUR, 0, CONVERT(datetime2, i.start_time)), 0),
+                    SUM(rs.count_executions),
+                    SUM(rs.avg_duration * rs.count_executions) /
+                        NULLIF(SUM(rs.count_executions), 0) / 1000.0,
+                    SUM(rs.avg_cpu_time * rs.count_executions) /
+                        NULLIF(SUM(rs.count_executions), 0) / 1000.0
+                FROM sys.query_store_runtime_stats rs
+                JOIN sys.query_store_runtime_stats_interval i
+                    ON i.runtime_stats_interval_id = rs.runtime_stats_interval_id
+                WHERE i.start_time >= DATEADD(HOUR, -24, SYSUTCDATETIME())
+                GROUP BY DATEADD(HOUR, DATEDIFF(HOUR, 0, CONVERT(datetime2, i.start_time)), 0)
+                ORDER BY 1
+            """)
+            result['trend'] = [{
+                'hour': str(row[0]), 'executions': row[1],
+                'avg_duration_ms': round(row[2], 2) if row[2] is not None else None,
+                'avg_cpu_ms': round(row[3], 2) if row[3] is not None else None
+            } for row in cursor.fetchall()]
+            result['status'] = 'SUCCESS'
+        except Exception as error:
+            result.update(status='NOT_AVAILABLE', reason=self._error_message(error))
+            logging.warning("SQL Server Query Store %s: %s", self.name, result['reason'])
     
     def collect_discovered_databases(self):
         """Discover user databases and collect each one independently."""
@@ -289,7 +370,10 @@ class SnowflakeMonitor(DatabaseMonitor):
             'storage': [],
             'queries': {},
             'spill': {},
-            'expensive_queries': []
+            'expensive_queries': [],
+            'activity_trend': [],
+            'credit_trend': [],
+            'clustering': {'status': 'NOT_AVAILABLE', 'tables': []}
         }
         
         conn = None
@@ -309,25 +393,50 @@ class SnowflakeMonitor(DatabaseMonitor):
             )
             cursor = conn.cursor()
             
-            # Warehouse utilization
+            warehouse_stats = {}
             cursor.execute("""
-                SELECT 
-                    warehouse_name,
-                    COUNT(*) as query_count,
-                    AVG(execution_time) / 1000 as avg_execution_sec
+                SELECT warehouse_name, COUNT(*) as query_count,
+                    AVG(execution_time) / 1000 as avg_execution_sec,
+                    MAX(execution_time) / 1000 as max_execution_sec,
+                    SUM(queued_overload_time) / 1000 as queued_overload_sec
                 FROM SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY
-                WHERE start_time >= DATEADD(HOUR, -1, CURRENT_TIMESTAMP())
+                WHERE start_time >= DATEADD(HOUR, -24, CURRENT_TIMESTAMP())
                 AND warehouse_name IS NOT NULL
                 GROUP BY warehouse_name
                 ORDER BY query_count DESC
-                LIMIT 5
+                LIMIT 20
             """)
             for row in cursor.fetchall():
-                metrics['warehouses'].append({
-                    'name': row[0],
-                    'queries': row[1],
-                    'avg_exec': round(row[2], 2) if row[2] else 0
-                })
+                warehouse_stats[row[0]] = {
+                    'queries_24h': row[1],
+                    'avg_execution_sec_24h': round(row[2], 2) if row[2] else 0,
+                    'max_execution_sec_24h': round(row[3], 2) if row[3] else 0,
+                    'queued_overload_sec_24h': round(row[4], 2) if row[4] else 0
+                }
+
+            try:
+                cursor.execute("""
+                    SELECT warehouse_name, warehouse_size, warehouse_type,
+                        min_cluster_count, max_cluster_count, scaling_policy,
+                        auto_suspend, auto_resume, warehouse_owner
+                    FROM SNOWFLAKE.ACCOUNT_USAGE.WAREHOUSES
+                    WHERE deleted_on IS NULL
+                    ORDER BY warehouse_name
+                """)
+                for row in cursor.fetchall():
+                    metrics['warehouses'].append({
+                        'name': row[0], 'size': row[1], 'type': row[2],
+                        'min_cluster_count': row[3], 'max_cluster_count': row[4],
+                        'scaling_policy': row[5], 'auto_suspend_seconds': row[6],
+                        'auto_resume': row[7], 'owner': row[8],
+                        **warehouse_stats.pop(row[0], {})
+                    })
+            except Exception as error:
+                logging.warning("Snowflake warehouse details %s: %s",
+                                self.name, self._error_message(error))
+
+            for name, details in warehouse_stats.items():
+                metrics['warehouses'].append({'name': name, **details})
             
             # Credit consumption
             cursor.execute("""
@@ -341,6 +450,25 @@ class SnowflakeMonitor(DatabaseMonitor):
             """)
             for row in cursor.fetchall():
                 metrics['credits'][row[0]] = float(round(row[1], 4))
+            for warehouse in metrics['warehouses']:
+                warehouse['credits_24h'] = metrics['credits'].get(warehouse['name'], 0)
+
+            try:
+                cursor.execute("""
+                    SELECT TO_VARCHAR(DATE_TRUNC('HOUR', start_time), 'YYYY-MM-DD HH24:MI'),
+                        SUM(credits_used)
+                    FROM SNOWFLAKE.ACCOUNT_USAGE.WAREHOUSE_METERING_HISTORY
+                    WHERE start_time >= DATEADD(HOUR, -24, CURRENT_TIMESTAMP())
+                    GROUP BY 1
+                    ORDER BY 1
+                """)
+                metrics['credit_trend'] = [
+                    {'hour': row[0], 'credits': float(row[1] or 0)}
+                    for row in cursor.fetchall()
+                ]
+            except Exception as error:
+                logging.warning("Snowflake credit trend %s: %s",
+                                self.name, self._error_message(error))
             
             # Storage usage
             cursor.execute("""
@@ -359,6 +487,44 @@ class SnowflakeMonitor(DatabaseMonitor):
                     'database': row[0],
                     'size_gb': round(row[1], 2)
                 })
+
+            try:
+                cursor.execute("""
+                    SELECT t.table_catalog, t.table_schema, t.table_name,
+                        t.clustering_key, t.row_count, t.bytes,
+                        COALESCE(c.credits_7d, 0), COALESCE(c.bytes_reclustered_7d, 0)
+                    FROM SNOWFLAKE.ACCOUNT_USAGE.TABLES t
+                    LEFT JOIN (
+                        SELECT database_name, schema_name, table_name,
+                            SUM(credits_used) AS credits_7d,
+                            SUM(num_bytes_reclustered) AS bytes_reclustered_7d
+                        FROM SNOWFLAKE.ACCOUNT_USAGE.AUTOMATIC_CLUSTERING_HISTORY
+                        WHERE start_time >= DATEADD(DAY, -7, CURRENT_TIMESTAMP())
+                        GROUP BY database_name, schema_name, table_name
+                    ) c ON c.database_name = t.table_catalog
+                       AND c.schema_name = t.table_schema AND c.table_name = t.table_name
+                    WHERE t.deleted IS NULL AND t.table_catalog = CURRENT_DATABASE()
+                    ORDER BY t.bytes DESC
+                    LIMIT 20
+                """)
+                metrics['clustering'] = {
+                    'status': 'SUCCESS',
+                    'lookback_days': 7,
+                    'tables': [{
+                        'database': row[0], 'schema': row[1], 'table': row[2],
+                        'clustering_key': row[3] or 'None',
+                        'rows': row[4], 'size_gb': round(row[5] / (1024 ** 3), 2) if row[5] else 0,
+                        'automatic_clustering_credits_7d': round(float(row[6] or 0), 4),
+                        'bytes_reclustered_7d': row[7] or 0
+                    } for row in cursor.fetchall()]
+                }
+            except Exception as error:
+                metrics['clustering'] = {
+                    'status': 'NOT_AVAILABLE', 'tables': [],
+                    'reason': self._error_message(error)
+                }
+                logging.warning("Snowflake clustering metrics %s: %s",
+                                self.name, metrics['clustering']['reason'])
             
             # Active queries
             cursor.execute("""
@@ -391,19 +557,44 @@ class SnowflakeMonitor(DatabaseMonitor):
 
             cursor.execute("""
                 SELECT query_id, warehouse_name, database_name, execution_status,
-                    total_elapsed_time, queued_overload_time,
+                    LEFT(query_text, 300), execution_time, compilation_time,
+                    queued_overload_time, bytes_scanned, partitions_scanned, partitions_total,
                     bytes_spilled_to_local_storage, bytes_spilled_to_remote_storage
                 FROM SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY
-                WHERE start_time >= DATEADD(HOUR, -1, CURRENT_TIMESTAMP())
-                ORDER BY total_elapsed_time DESC
+                WHERE start_time >= DATEADD(HOUR, -24, CURRENT_TIMESTAMP())
+                AND execution_status <> 'RUNNING'
+                ORDER BY execution_time DESC
                 LIMIT 10
             """)
             for row in cursor.fetchall():
                 metrics['expensive_queries'].append({
                     'query_id': row[0], 'warehouse': row[1], 'database': row[2],
-                    'status': row[3], 'elapsed_ms': row[4], 'queue_ms': row[5],
-                    'local_spill_bytes': row[6], 'remote_spill_bytes': row[7]
+                    'status': row[3], 'query': row[4],
+                    'execution_ms': row[5], 'compilation_ms': row[6],
+                    'queue_overload_ms': row[7], 'bytes_scanned': row[8],
+                    'partitions_scanned': row[9], 'partitions_total': row[10],
+                    'local_spill_bytes': row[11], 'remote_spill_bytes': row[12]
                 })
+
+            cursor.execute("""
+                SELECT TO_VARCHAR(DATE_TRUNC('HOUR', start_time), 'YYYY-MM-DD HH24:MI'),
+                    COUNT(*), AVG(execution_time) / 1000,
+                    AVG(queued_overload_time) / 1000,
+                    SUM(bytes_spilled_to_local_storage) / (1024 * 1024 * 1024),
+                    SUM(bytes_spilled_to_remote_storage) / (1024 * 1024 * 1024)
+                FROM SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY
+                WHERE start_time >= DATEADD(HOUR, -24, CURRENT_TIMESTAMP())
+                AND warehouse_name IS NOT NULL AND execution_status <> 'RUNNING'
+                GROUP BY 1
+                ORDER BY 1
+            """)
+            metrics['activity_trend'] = [{
+                'hour': row[0], 'queries': row[1],
+                'avg_execution_sec': round(row[2], 2) if row[2] else 0,
+                'avg_queue_sec': round(row[3] or 0, 2),
+                'local_spill_gb': round(row[4] or 0, 3),
+                'remote_spill_gb': round(row[5] or 0, 3)
+            } for row in cursor.fetchall()]
             
             metrics['status'] = 'SUCCESS'
             
@@ -876,16 +1067,76 @@ def performance_findings(db, thresholds):
         queries = db.get('expensive_queries', [])
         queue_limit = limits.get('queue_time_warning_sec', 60)
         critical = limits.get('queue_time_critical_sec', 300)
-        queued = [q for q in queries if q.get('queue_ms') is not None
-                  and q['queue_ms'] >= queue_limit * 1000]
+        queued = [q for q in queries if q.get('queue_overload_ms') is not None
+                  and q['queue_overload_ms'] >= queue_limit * 1000]
         if queued:
-            max_queue = max(q['queue_ms'] for q in queued) / 1000
+            max_queue = max(q['queue_overload_ms'] for q in queued) / 1000
             add('Critical' if max_queue >= critical else 'Warning',
                 f'{len(queued)} of the 10 longest queries queued for at least {queue_limit} seconds; '
                 f'maximum {max_queue:g} seconds.',
                 'Inspect warehouse concurrency and query history; consider workload isolation or '
                 'scaling the warehouse after reviewing cost.')
+        candidates = [table for table in db.get('clustering', {}).get('tables', [])
+                      if table.get('size_gb', 0) >= 10 and table.get('clustering_key') == 'None']
+        if candidates:
+            add('Info', f'{len(candidates)} large table(s) have no clustering key.',
+                'Do not add a key based on size alone. Review slow-query profiles for selective '
+                'filter or join columns, inspect SYSTEM$CLUSTERING_INFORMATION, and compare '
+                'query improvement against automatic-clustering credits and maintenance cost.')
+        costly_tables = [table for table in db.get('clustering', {}).get('tables', [])
+                         if table.get('automatic_clustering_credits_7d', 0) > 0]
+        if costly_tables:
+            add('Info', f'{len(costly_tables)} table(s) used automatic-clustering credits in the last 7 days.',
+                'Review clustering history and query profiles to confirm the pruning benefit justifies '
+                'reclustering cost; adjust the clustering key only after measuring representative queries.')
     return findings
+
+
+def render_line_chart(title, points, value_key, unit):
+    """Render a small accessible SVG trend chart from collector-owned numeric data."""
+    valid = []
+    for point in points:
+        try:
+            value = float(point[value_key])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if value >= 0:
+            valid.append((str(point.get('hour', '')), value))
+    if not valid:
+        return ''
+    width, height = 640, 210
+    left, right, top, bottom = 52, 16, 22, 38
+    plot_width, plot_height = width - left - right, height - top - bottom
+    maximum = max(value for _, value in valid) or 1
+    coords = [
+        (left + index * plot_width / max(len(valid) - 1, 1),
+         top + plot_height * (1 - value / maximum), label, value)
+        for index, (label, value) in enumerate(valid)
+    ]
+    polyline = ' '.join(f'{x:.1f},{y:.1f}' for x, y, _, _ in coords)
+    labels = [coords[index] for index in sorted({0, len(coords) // 2, len(coords) - 1})]
+    labels_html = ''
+    for x, _, label, _ in labels:
+        compact_label = label[11:16] if len(label) > 15 and label[10] in (' ', 'T') else label[-5:]
+        labels_html += (
+            f'<text x="{x:.1f}" y="{height - 10}" text-anchor="middle">'
+            f'{escape(compact_label)}</text>'
+        )
+    circles = ''.join(
+        f'<circle cx="{x:.1f}" cy="{y:.1f}" r="3"><title>{escape(label)}: '
+        f'{value:g} {escape(unit)}</title></circle>'
+        for x, y, label, value in coords
+    )
+    return (
+        f'<figure class="trend-chart"><figcaption>{escape(title)}</figcaption>'
+        f'<svg viewBox="0 0 {width} {height}" role="img" aria-label="{escape(title)}">'
+        f'<line x1="{left}" y1="{top + plot_height}" x2="{width - right}" '
+        f'y2="{top + plot_height}" /><polyline points="{polyline}" />{circles}'
+        f'<text x="4" y="{top + 4}">{maximum:g}</text>'
+        f'<text x="4" y="{top + plot_height}">0</text>{labels_html}</svg>'
+        f'<p class="chart-summary">Peak: {max(value for _, value in valid):g} {escape(unit)}</p>'
+        f'</figure>'
+    )
 
 
 def generate_html_dashboard(all_metrics, config, *, setup_html='', setup_script=''):
@@ -931,6 +1182,14 @@ def generate_html_dashboard(all_metrics, config, *, setup_html='', setup_script=
         .detail-items {{ padding-left: 24px; }}
         .detail-items > li {{ margin: 8px 0; }}
         .detail-empty {{ color: #6b7280; }}
+        .trend-chart {{ margin: 12px 0; padding: 12px; border: 1px solid #e5e7eb; border-radius: 6px; }}
+        .trend-chart figcaption {{ font-weight: 600; margin-bottom: 8px; }}
+        .trend-chart svg {{ width: 100%; height: auto; overflow: visible; }}
+        .trend-chart line {{ stroke: #9ca3af; stroke-width: 1; }}
+        .trend-chart polyline {{ fill: none; stroke: #4f46e5; stroke-width: 3; }}
+        .trend-chart circle {{ fill: #4f46e5; }}
+        .trend-chart text {{ fill: #4b5563; font: 11px sans-serif; }}
+        .chart-summary {{ color: #4b5563; font-size: 12px; }}
         .db-type {{ display: inline-block; padding: 3px 10px; border-radius: 12px; font-size: 11px; font-weight: bold; margin-bottom: 10px; }}
         .db-type.sqlserver {{ background: #dbeafe; color: #1e40af; }}
         .db-type.snowflake {{ background: #dbeafe; color: #0369a1; }}
@@ -1145,6 +1404,42 @@ def generate_html_dashboard(all_metrics, config, *, setup_html='', setup_script=
                     '<section class="detail-section"><h3>Performance findings and next steps</h3>'
                     f'{content}</section>'
                 )
+            if db_type == 'snowflake' and status == 'SUCCESS':
+                charts = ''.join((
+                    render_line_chart('Snowflake query volume per hour (24h)',
+                                      db.get('activity_trend', []), 'queries', 'queries'),
+                    render_line_chart('Snowflake average query duration per hour (24h)',
+                                      db.get('activity_trend', []), 'avg_execution_sec', 'seconds'),
+                    render_line_chart('Snowflake average overload queue per hour (24h)',
+                                      db.get('activity_trend', []), 'avg_queue_sec', 'seconds'),
+                    render_line_chart('Snowflake local spill per hour (24h)',
+                                      db.get('activity_trend', []), 'local_spill_gb', 'GB'),
+                    render_line_chart('Snowflake remote spill per hour (24h)',
+                                      db.get('activity_trend', []), 'remote_spill_gb', 'GB'),
+                    render_line_chart('Snowflake warehouse credits per hour (24h)',
+                                      db.get('credit_trend', []), 'credits', 'credits')
+                ))
+                if charts:
+                    detail_sections.append(
+                        '<section class="detail-section"><h3>24-hour performance graphs</h3>'
+                        f'{charts}</section>'
+                    )
+            elif db_type == 'sqlserver' and status == 'SUCCESS':
+                query_store = db.get('query_store', {})
+                if query_store.get('status') == 'SUCCESS':
+                    charts = ''.join((
+                        render_line_chart('SQL Server Query Store executions per hour (24h)',
+                                          query_store.get('trend', []), 'executions', 'executions'),
+                        render_line_chart('SQL Server Query Store average duration per hour (24h)',
+                                          query_store.get('trend', []), 'avg_duration_ms', 'milliseconds'),
+                        render_line_chart('SQL Server Query Store average CPU per hour (24h)',
+                                          query_store.get('trend', []), 'avg_cpu_ms', 'milliseconds')
+                    ))
+                    if charts:
+                        detail_sections.append(
+                            '<section class="detail-section"><h3>24-hour performance graphs</h3>'
+                            f'{charts}</section>'
+                        )
             for key, value in db.items():
                 if key in ('name', 'type', 'status'):
                     continue
