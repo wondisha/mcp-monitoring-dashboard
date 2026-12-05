@@ -1,4 +1,5 @@
 import os
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -276,6 +277,92 @@ class SQLDiscoveryTests(unittest.TestCase):
 
 
 class PerformanceDiagnosticsTests(unittest.TestCase):
+    def test_daily_query_aggregation_weights_cache_and_excludes_missing_samples(self):
+        cursor = MagicMock()
+        cursor.fetchall.return_value = []
+        dashboard.SnowflakeMonitor({'name': 'SF', 'type': 'snowflake'}, {})._collect_warehouse_daily(cursor, {})
+        sql = cursor.execute.call_args_list[0].args[0]
+        sql = sql.replace('SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY', 'query_history')
+        sql = sql.replace("TO_VARCHAR(DATE_TRUNC('DAY', CONVERT_TIMEZONE('UTC', START_TIME)), 'YYYY-MM-DD')",
+                          'SUBSTR(START_TIME, 1, 10)')
+        sql = sql.replace('DATEADD(DAY, -7, CURRENT_TIMESTAMP())', "'2025-01-01'")
+        with sqlite3.connect(':memory:') as db:
+            db.create_function('POWER', 2, pow)
+            db.execute('''CREATE TABLE query_history (
+                WAREHOUSE_NAME TEXT, START_TIME TEXT, BYTES_SCANNED INTEGER,
+                PERCENTAGE_SCANNED_FROM_CACHE REAL, BYTES_SPILLED_TO_LOCAL_STORAGE INTEGER,
+                BYTES_SPILLED_TO_REMOTE_STORAGE INTEGER, QUEUED_OVERLOAD_TIME INTEGER,
+                QUEUED_PROVISIONING_TIME INTEGER)''')
+            db.executemany('INSERT INTO query_history VALUES (?, ?, ?, ?, ?, ?, ?, ?)', [
+                ('WH', '2025-01-02', 100, .2, 1024 ** 3, 0, 1000, 2000),
+                ('WH', '2025-01-02', 900, .8, 0, 2 * 1024 ** 3, 3000, 0),
+                ('WH', '2025-01-02', 5000, None, 0, 0, 0, 0),
+                ('WH', '2025-01-02', 0, .9, 0, 0, 0, 0),
+                ('OTHER', '2025-01-02', 0, None, 0, 0, 0, 0),
+            ])
+            rows = {row[0]: row for row in db.execute(sql)}
+        self.assertAlmostEqual(rows['WH'][5], 74.0)
+        self.assertEqual(rows['WH'][4], 2)
+        self.assertEqual(rows['WH'][6:], (1, 2, 4.0, 2.0))
+        self.assertIsNone(rows['OTHER'][5])
+
+    def test_daily_warehouse_checks_are_independent_and_preserve_metrics(self):
+        cursor = MagicMock()
+        cursor.fetchall.side_effect = [
+            [('WH', '2025-01-01', 2, 1000, 2, 25.0, 1.5, 0.25, 30, 12)],
+            RuntimeError('load history denied'),
+            [('WH', '2025-01-01', 2, 3, 4, 1, 1, 3)],
+        ]
+        monitor = dashboard.SnowflakeMonitor({'name': 'SF', 'type': 'snowflake'}, {})
+        metrics = {'name': 'SF', 'type': 'snowflake', 'status': 'SUCCESS'}
+        monitor._collect_warehouse_daily(cursor, metrics)
+        monitor._validation(metrics, True)
+        query_sql, load_sql, events_sql = [call.args[0] for call in cursor.execute.call_args_list]
+        self.assertIn('BYTES_SCANNED * PERCENTAGE_SCANNED_FROM_CACHE', query_sql)
+        self.assertIn('NULLIF(SUM(CASE WHEN BYTES_SCANNED > 0', query_sql)
+        self.assertIn('AVG(AVG_RUNNING), MAX(AVG_RUNNING)', load_sql)
+        self.assertIn("EVENT_NAME = 'SUSPEND_WAREHOUSE' AND EVENT_STATE = 'STARTED'", events_sql)
+        self.assertIn("EVENT_NAME = 'SPINUP_CLUSTER' AND EVENT_STATE = 'STARTED'", events_sql)
+        self.assertIn("EVENT_NAME = 'WAREHOUSE_CONSISTENT' AND EVENT_STATE = 'COMPLETED'", events_sql)
+        query = metrics['warehouse_daily_queries']['rows'][0]
+        self.assertEqual((query['ssd_cache_percent'], query['local_spill_gib'],
+                          query['remote_spill_gib']), (25.0, 1.5, 0.25))
+        events = metrics['warehouse_daily_events']['rows'][0]
+        self.assertEqual((events['suspend_events'], events['resume_events'],
+                          events['cluster_spinups'], events['cluster_spindowns']), (2, 3, 4, 1))
+        self.assertEqual(metrics['live_validation']['warehouse_daily_load'], 'NOT_AVAILABLE')
+        html = dashboard.generate_html_dashboard([{'name': 'Dev', 'databases': [metrics]}], {})
+        self.assertIn('load history denied', html)
+        self.assertIn('Cluster spinups started', html)
+        self.assertIn('Local disk spill', html)
+
+    def test_daily_graphs_keep_warehouses_and_missing_samples_separate(self):
+        metrics = {'name': 'SF', 'type': 'snowflake', 'status': 'SUCCESS',
+                   'warehouse_daily_queries': {'status': 'SUCCESS', 'rows': [
+                       {'warehouse': '<WH>', 'day_utc': '2025-01-01',
+                        'ssd_cache_percent': None, 'local_spill_gib': 0},
+                       {'warehouse': '<WH>', 'day_utc': '2025-01-03',
+                        'ssd_cache_percent': 50, 'local_spill_gib': 2},
+                       {'warehouse': 'OTHER', 'day_utc': '2025-01-02',
+                        'ssd_cache_percent': 80},
+                   ]},
+                   'warehouse_daily_load': {'status': 'SUCCESS', 'rows': [
+                       {'warehouse': '<WH>', 'day_utc': '2025-01-03', 'observed_intervals': 12,
+                        'avg_running': 1.5, 'max_interval_avg_running': 2.5},
+                   ]}}
+        html = dashboard.generate_html_dashboard([{'name': 'Dev', 'databases': [metrics]}], {})
+        self.assertIn('&lt;WH&gt;', html)
+        self.assertNotIn('<WH>', html)
+        self.assertIn('Highest 5-minute average running load', html)
+        graphs = dashboard.render_warehouse_daily_graphs(metrics)
+        first = graphs.split('<summary>OTHER</summary>')[0]
+        cache = first.split('<figcaption>SSD local cache scan fraction</figcaption>')[1].split('</figure>')[0]
+        self.assertIn('2025-01-03', cache)
+        self.assertNotIn('2025-01-01', cache)
+        self.assertNotIn('2025-01-02', first)
+        self.assertIn('does not establish zero activity',
+                      dashboard.render_warehouse_daily_graphs({'warehouse_daily_load': {'rows': []}}))
+
     def test_snowflake_extended_checks_are_independent_and_show_partial_reason(self):
         cursor = MagicMock()
         cursor.fetchall.side_effect = [

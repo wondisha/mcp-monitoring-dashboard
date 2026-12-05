@@ -93,7 +93,10 @@ class DatabaseMonitor:
                                ('replication_history', 'replication_history'),
                                ('cache_analysis', 'cache_analysis'),
                                ('compute_pools', 'compute_pools'),
-                               ('snowpark_services', 'snowpark_services')):
+                               ('snowpark_services', 'snowpark_services'),
+                               ('warehouse_daily_queries', 'warehouse_daily_queries'),
+                               ('warehouse_daily_load', 'warehouse_daily_load'),
+                               ('warehouse_daily_events', 'warehouse_daily_events')):
                 result = metrics.get(key, {})
                 checks[label] = result.get('status', 'NOT_CHECKED')
                 if result.get('reason'):
@@ -451,6 +454,58 @@ class SnowflakeMonitor(DatabaseMonitor):
         self._optional_show(cursor, metrics, 'snowpark_services', 'SHOW SERVICES IN ACCOUNT LIMIT 100',
                             ('name', 'status', 'database_name', 'schema_name', 'compute_pool',
                              'current_instances', 'target_instances'))
+
+    def _collect_warehouse_daily(self, cursor, metrics):
+        self._optional_rows(cursor, metrics, 'warehouse_daily_queries', """
+            SELECT WAREHOUSE_NAME,
+                TO_VARCHAR(DATE_TRUNC('DAY', CONVERT_TIMEZONE('UTC', START_TIME)), 'YYYY-MM-DD'),
+                COUNT(*), SUM(BYTES_SCANNED),
+                COUNT(CASE WHEN BYTES_SCANNED > 0 AND PERCENTAGE_SCANNED_FROM_CACHE IS NOT NULL THEN 1 END),
+                SUM(CASE WHEN BYTES_SCANNED > 0 AND PERCENTAGE_SCANNED_FROM_CACHE IS NOT NULL
+                    THEN BYTES_SCANNED * PERCENTAGE_SCANNED_FROM_CACHE END) /
+                NULLIF(SUM(CASE WHEN BYTES_SCANNED > 0 AND PERCENTAGE_SCANNED_FROM_CACHE IS NOT NULL
+                    THEN BYTES_SCANNED END), 0) * 100,
+                SUM(BYTES_SPILLED_TO_LOCAL_STORAGE) / POWER(1024, 3),
+                SUM(BYTES_SPILLED_TO_REMOTE_STORAGE) / POWER(1024, 3),
+                SUM(QUEUED_OVERLOAD_TIME) / 1000.0,
+                SUM(QUEUED_PROVISIONING_TIME) / 1000.0
+            FROM SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY
+            WHERE START_TIME >= DATEADD(DAY, -7, CURRENT_TIMESTAMP())
+              AND WAREHOUSE_NAME IS NOT NULL
+            GROUP BY 1, 2 ORDER BY 1, 2
+        """, ('warehouse', 'day_utc', 'queries', 'bytes_scanned', 'cache_sample_queries',
+              'ssd_cache_percent', 'local_spill_gib', 'remote_spill_gib',
+              'overload_queue_seconds', 'provisioning_queue_seconds'))
+        self._optional_rows(cursor, metrics, 'warehouse_daily_load', """
+            SELECT WAREHOUSE_NAME,
+                TO_VARCHAR(DATE_TRUNC('DAY', CONVERT_TIMEZONE('UTC', START_TIME)), 'YYYY-MM-DD'),
+                COUNT(*), AVG(AVG_RUNNING), MAX(AVG_RUNNING), AVG(AVG_QUEUED_LOAD),
+                MAX(AVG_QUEUED_LOAD), AVG(AVG_QUEUED_PROVISIONING), AVG(AVG_BLOCKED)
+            FROM SNOWFLAKE.ACCOUNT_USAGE.WAREHOUSE_LOAD_HISTORY
+            WHERE START_TIME >= DATEADD(DAY, -7, CURRENT_TIMESTAMP())
+              AND WAREHOUSE_NAME IS NOT NULL
+            GROUP BY 1, 2 ORDER BY 1, 2
+        """, ('warehouse', 'day_utc', 'observed_intervals', 'avg_running',
+              'max_interval_avg_running', 'avg_overload_queue', 'max_interval_avg_overload_queue',
+              'avg_provisioning_queue', 'avg_blocked'))
+        self._optional_rows(cursor, metrics, 'warehouse_daily_events', """
+            SELECT WAREHOUSE_NAME,
+                TO_VARCHAR(DATE_TRUNC('DAY', CONVERT_TIMEZONE('UTC', TIMESTAMP)), 'YYYY-MM-DD'),
+                COUNT(CASE WHEN EVENT_NAME = 'SUSPEND_WAREHOUSE' AND EVENT_STATE = 'STARTED' THEN 1 END),
+                COUNT(CASE WHEN EVENT_NAME = 'RESUME_WAREHOUSE' AND EVENT_STATE = 'STARTED' THEN 1 END),
+                COUNT(CASE WHEN EVENT_NAME = 'SPINUP_CLUSTER' AND EVENT_STATE = 'STARTED' THEN 1 END),
+                COUNT(CASE WHEN EVENT_NAME = 'SPINDOWN_CLUSTER' AND EVENT_STATE = 'STARTED' THEN 1 END),
+                MIN(CASE WHEN EVENT_NAME = 'WAREHOUSE_CONSISTENT' AND EVENT_STATE = 'COMPLETED'
+                         THEN TRY_TO_NUMBER(CLUSTER_COUNT) END),
+                MAX(CASE WHEN EVENT_NAME = 'WAREHOUSE_CONSISTENT' AND EVENT_STATE = 'COMPLETED'
+                         THEN TRY_TO_NUMBER(CLUSTER_COUNT) END)
+            FROM SNOWFLAKE.ACCOUNT_USAGE.WAREHOUSE_EVENTS_HISTORY
+            WHERE TIMESTAMP >= DATEADD(DAY, -7, CURRENT_TIMESTAMP())
+              AND WAREHOUSE_NAME IS NOT NULL
+            GROUP BY 1, 2 ORDER BY 1, 2
+        """, ('warehouse', 'day_utc', 'suspend_events', 'resume_events',
+              'cluster_spinups', 'cluster_spindowns', 'min_observed_clusters',
+              'max_observed_clusters'))
     
     def collect_metrics(self):
         if not snowflake:
@@ -705,6 +760,7 @@ class SnowflakeMonitor(DatabaseMonitor):
             } for row in cursor.fetchall()]
 
             self._collect_extended_diagnostics(cursor, metrics)
+            self._collect_warehouse_daily(cursor, metrics)
             
             metrics['status'] = 'SUCCESS'
             
@@ -1328,6 +1384,12 @@ def performance_findings(db, thresholds):
                  'Check access to REPLICATION_GROUP_REFRESH_HISTORY in the secondary account.'),
                 ('cache_analysis', 'Cache analysis',
                  'Check access to QUERY_HISTORY and the reported error.'),
+                ('warehouse_daily_queries', 'Daily warehouse query history',
+                 'Check access to QUERY_HISTORY and the reported error.'),
+                ('warehouse_daily_load', 'Daily warehouse load history',
+                 'Check access to WAREHOUSE_LOAD_HISTORY and the reported error.'),
+                ('warehouse_daily_events', 'Daily warehouse event history',
+                 'Check access to WAREHOUSE_EVENTS_HISTORY and the reported error.'),
                 ('compute_pools', 'Compute pools',
                  'Check access to SHOW COMPUTE POOLS and the reported error.'),
                 ('snowpark_services', 'Snowpark services',
@@ -1453,7 +1515,7 @@ def render_line_chart(title, points, value_key, unit):
     )
 
 
-def render_bar_chart(title, values, unit):
+def render_bar_chart(title, values, unit, limit=5):
     """Render a bounded, labelled comparison of measured values."""
     data = []
     for label, value in values:
@@ -1463,7 +1525,7 @@ def render_bar_chart(title, values, unit):
             continue
         if math.isfinite(number) and number >= 0:
             data.append((str(label), number))
-    data = data[:5]
+    data = data[:limit]
     if not data:
         return ''
     maximum = max(value for _, value in data) or 1
@@ -1477,6 +1539,57 @@ def render_bar_chart(title, values, unit):
         for label, value in data
     )
     return f'<figure class="bar-chart"><figcaption>{escape(title)}</figcaption>{bars}</figure>'
+
+
+def render_warehouse_daily_graphs(db):
+    """Show observed UTC dates separately for each warehouse and history source."""
+    specs = (
+        ('warehouse_daily_queries', (
+            ('SSD local cache scan fraction', 'ssd_cache_percent', '%'),
+            ('Local disk spill', 'local_spill_gib', 'GiB'),
+            ('Remote disk spill', 'remote_spill_gib', 'GiB'),
+            ('Overload queue time', 'overload_queue_seconds', 'seconds'),
+            ('Provisioning queue time', 'provisioning_queue_seconds', 'seconds'),
+        )),
+        ('warehouse_daily_load', (
+            ('Average running query load', 'avg_running', 'queries'),
+            ('Highest 5-minute average running load', 'max_interval_avg_running', 'queries'),
+            ('Average overload queued load', 'avg_overload_queue', 'queries'),
+            ('Average provisioning queued load', 'avg_provisioning_queue', 'queries'),
+            ('Average blocked query load', 'avg_blocked', 'queries'),
+        )),
+        ('warehouse_daily_events', (
+            ('Warehouse suspends started', 'suspend_events', 'events'),
+            ('Warehouse resumes started', 'resume_events', 'events'),
+            ('Cluster spinups started', 'cluster_spinups', 'events'),
+            ('Cluster spindowns started', 'cluster_spindowns', 'events'),
+        )),
+    )
+    warehouses = {}
+    for source, charts in specs:
+        for row in db.get(source, {}).get('rows', []):
+            warehouse = row.get('warehouse')
+            day = row.get('day_utc')
+            if warehouse is not None and day is not None:
+                warehouses.setdefault(str(warehouse), {}).setdefault(source, []).append(row)
+    if not warehouses:
+        return ('<p class="detail-empty">No daily warehouse history was collected. '
+                'Empty history does not establish zero activity; check validation and source delays.</p>')
+    result = []
+    for index, (warehouse, sources) in enumerate(sorted(warehouses.items())):
+        charts_html = []
+        for source, charts in specs:
+            rows = sorted(sources.get(source, []), key=lambda row: str(row['day_utc']))
+            for title, key, unit in charts:
+                chart = render_bar_chart(title, [(row['day_utc'], row.get(key)) for row in rows],
+                                         unit, limit=8)
+                if chart:
+                    charts_html.append(chart)
+        result.append(
+            f'<details{" open" if index == 0 else ""}><summary>{escape(warehouse)}</summary>'
+            f'<div class="graph-grid">{"".join(charts_html)}</div></details>'
+        )
+    return ''.join(result)
 
 
 def render_snapshot_graphs(db):
@@ -1888,6 +2001,21 @@ def generate_html_dashboard(all_metrics, config, *, setup_html='', setup_script=
                     f'{content}</section>'
                 )
             if db_type == 'snowflake' and status == 'SUCCESS':
+                detail_sections.append(
+                    '<section class="detail-section"><h3>Daily warehouse workload (UTC)</h3>'
+                    '<p class="section-note">Rolling last 7 days; the first and current UTC dates may be partial. '
+                    'Query history can lag 45 minutes; load and event history can lag 3 hours. '
+                    'Missing dates and unavailable values are not zero. SSD cache is the fraction of scanned '
+                    'bytes served from local disk cache, not result cache. Running and queued load are '
+                    'averages of observed 5-minute intervals, not peak concurrent query counts. '
+                    'Suspend/resume and cluster events are starts, not active cluster counts; '
+                    'cluster events can also occur during warehouse suspend or resume. '
+                    'See the daily history details below for sample counts and observed cluster counts.</p>'
+                    '<p class="section-note">Investigate remote spill with query profiles and compare '
+                    'warehouse sizing costs; compare queueing with workload concurrency and scaling policy. '
+                    'Review suspend/resume frequency alongside cache behavior before adjusting auto-suspend.</p>'
+                    f'{render_warehouse_daily_graphs(db)}</section>'
+                )
                 charts = ''.join((
                     render_line_chart('Snowflake query volume per hour (24h)',
                                       db.get('activity_trend', []), 'queries', 'queries'),
