@@ -151,6 +151,30 @@ current role; empty lists do not prove none exist. The checks require access to
 the relevant `SNOWFLAKE.ACCOUNT_USAGE` views and SHOW commands. No resources are
 created, modified or restarted.
 
+The **Daily warehouse workload (UTC)** section separates warehouses over the
+rolling last seven days; the first and current UTC dates may be partial. It
+graphs SSD local-disk cache as the scanned-byte-weighted fraction for queries
+with positive scanned bytes and a reported cache fraction (not result-cache
+hits), local and remote spill in GiB, and total overload and provisioning queue
+time in seconds. Daily query details include the scan sample count and bytes.
+No eligible cache sample is unavailable, not 0%.
+
+Daily concurrency and queue load come from `WAREHOUSE_LOAD_HISTORY`: the daily
+average and highest observed five-minute interval average are not instantaneous
+peak concurrent query counts. The details include the number of observed
+intervals; missing intervals are not filled with zero. `WAREHOUSE_EVENTS_HISTORY`
+counts started warehouse suspend/resume and cluster spinup/spindown events, not
+both start and completion. Cluster events can also occur during warehouse
+resume or suspend, so they do not exclusively represent workload-driven scaling.
+The minimum and maximum cluster counts in the
+details are observations from completed `WAREHOUSE_CONSISTENT` events, not a
+continuous cluster utilization history. Missing dates and empty history do not
+establish zero activity. Query history may lag up to 45 minutes; load and event
+history may lag up to three hours. Each source is checked independently, and
+missing access is reported as partial validation. Compare queueing, spill and
+churn with query profiles and workload needs before changing warehouse size,
+scaling policy or auto-suspend.
+
 To monitor external containers, select **Docker** or **Kubernetes** and add a
 monitor in the interactive app. Docker uses `docker ps -a` with the app user's
 current Docker context; Kubernetes uses `kubectl get pods --all-namespaces` with
