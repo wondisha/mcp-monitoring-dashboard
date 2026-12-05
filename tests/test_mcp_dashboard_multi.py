@@ -180,7 +180,9 @@ class SQLDiscoveryTests(unittest.TestCase):
         self.assertIn('APP={MCP Monitoring Dashboard};', connection_string)
 
     def test_collection_uses_database_totals_and_closes_connection(self):
-        self.cursor.fetchone.side_effect = [(4, 1, 3, 0), (200.0, 100.0, 0)]
+        self.cursor.fetchone.side_effect = [
+            (4, 1, 3, 0), (200.0, 100.0, 0), ('OFF', 'OFF', None)
+        ]
         self.cursor.fetchall.side_effect = [[], [], [(12, 14, 'LCK_M_S', 2000, 3000)]]
         with patch.object(dashboard, 'pyodbc', self.driver):
             result = dashboard.SQLServerMonitor(self.config, {}).collect_metrics()
@@ -205,7 +207,9 @@ class SQLDiscoveryTests(unittest.TestCase):
         self.cursor.fetchall.return_value = [('app1', 'ONLINE', 1), ('app2', 'ONLINE', 1)]
         second_conn = MagicMock()
         second_cursor = second_conn.cursor.return_value
-        second_cursor.fetchone.side_effect = [(4, 1, 3, 0), (200.0, 100.0, 0)]
+        second_cursor.fetchone.side_effect = [
+            (4, 1, 3, 0), (200.0, 100.0, 0), ('OFF', 'OFF', None)
+        ]
         second_cursor.fetchall.side_effect = [[], [], []]
         self.driver.connect.side_effect = [self.conn, RuntimeError('access denied'), second_conn]
         with patch.object(dashboard, 'pyodbc', self.driver):
@@ -267,7 +271,11 @@ class PerformanceDiagnosticsTests(unittest.TestCase):
               'long_queries': [{'duration_sec': 900, 'blocking_pids': [42]}]}
         sf = {'type': 'snowflake', 'status': 'SUCCESS',
               'spill': {'local_gb': 0, 'remote_gb': 0.2},
-              'expensive_queries': [{'query_id': '<id>', 'queue_ms': 70000}]}
+              'expensive_queries': [{'query_id': '<id>', 'queue_overload_ms': 70000}],
+              'clustering': {'status': 'SUCCESS', 'tables': [
+                  {'table': 'LARGE', 'size_gb': 15, 'clustering_key': 'None',
+                   'automatic_clustering_credits_7d': 0}
+              ]}}
         config = {'thresholds': {'sqlserver': {'blocked_sessions_max': 1},
                                  'postgresql': {'long_query_critical_sec': 600}}}
         self.assertEqual([x['severity'] for x in dashboard.performance_findings(sql, config['thresholds'])],
@@ -275,12 +283,13 @@ class PerformanceDiagnosticsTests(unittest.TestCase):
         self.assertEqual([x['severity'] for x in dashboard.performance_findings(pg, config['thresholds'])],
                          ['Warning', 'Critical'])
         self.assertEqual([x['severity'] for x in dashboard.performance_findings(sf, config['thresholds'])],
-                         ['Critical', 'Warning'])
+                         ['Critical', 'Warning', 'Info'])
         html = dashboard.generate_html_dashboard([{'name': 'Dev', 'databases': [sql, pg, sf]}], config)
         self.assertIn('Performance findings and next steps', html)
         self.assertIn('blocking PIDs', html)
         self.assertIn('Not available', html)
         self.assertIn('&lt;id&gt;', html)
+        self.assertIn('Do not add a key based on size alone', html)
 
     def test_missing_data_and_failed_collection_are_not_reported_as_healthy(self):
         self.assertEqual(dashboard.performance_findings(
@@ -317,8 +326,17 @@ class PerformanceDiagnosticsTests(unittest.TestCase):
     def test_snowflake_collects_query_ids_and_queue_details(self):
         conn = MagicMock()
         cursor = conn.cursor.return_value
-        cursor.fetchall.side_effect = [[], [], [], [('id-1', 'WH', 'DB', 'SUCCESS',
-                                                     120000, 70000, 0, 100)]]
+        cursor.fetchall.side_effect = [
+            [('WH', 2, 1.2, 12.0, 5.0)],
+            [('WH', 'MEDIUM', 'STANDARD', 1, 3, 'STANDARD', 60, True, 'OWNER')],
+            [('WH', 0.3)],
+            [('2026-12-05 13:00', 0.3)],
+            [('DB', 2.4)],
+            [('DB', 'PUBLIC', 'LARGE', None, 100, 20 * 1024 ** 3, 0, 0)],
+            [('id-1', 'WH', 'DB', 'SUCCESS', 'select 1', 120000, 100, 70000,
+              1000, 1, 10, 0, 100)],
+            [('2026-12-05 13:00', 2, 1.2, 0.1, 0, 0)],
+        ]
         cursor.fetchone.side_effect = [(0,), (0, None, None)]
         driver = SimpleNamespace(connector=SimpleNamespace(connect=MagicMock(return_value=conn)))
         with patch.object(dashboard, 'snowflake', driver):
@@ -326,9 +344,68 @@ class PerformanceDiagnosticsTests(unittest.TestCase):
                 {'name': 'SF', 'user': 'monitor', 'password': 'test',
                  'account': 'account'}, {}).collect_metrics()
         self.assertEqual(result['status'], 'SUCCESS')
+        self.assertEqual(result['warehouses'][0]['size'], 'MEDIUM')
+        self.assertEqual(result['warehouses'][0]['max_cluster_count'], 3)
         self.assertEqual(result['expensive_queries'][0]['query_id'], 'id-1')
-        self.assertEqual(result['expensive_queries'][0]['queue_ms'], 70000)
+        self.assertEqual(result['expensive_queries'][0]['queue_overload_ms'], 70000)
+        self.assertEqual(result['clustering']['tables'][0]['size_gb'], 20.0)
+        self.assertEqual(result['activity_trend'][0]['queries'], 2)
+        self.assertEqual(result['credit_trend'][0]['credits'], 0.3)
         conn.close.assert_called_once()
+
+    def test_query_store_collects_detailed_queries_and_hourly_trend(self):
+        cursor = MagicMock()
+        cursor.fetchone.return_value = ('READ_WRITE', 'READ_WRITE', None)
+        cursor.fetchall.side_effect = [
+            [(12, 4, 'SELECT * FROM items', 20, 25.5, 800, 4.2, 12.3)],
+            [('2026-12-05 13:00', 20, 25.5, 4.2)],
+        ]
+        result = {'queries': [], 'trend': []}
+        dashboard.SQLServerMonitor({'name': 'SQL'}, {})._collect_query_store(cursor, result)
+        self.assertEqual(result['status'], 'SUCCESS')
+        self.assertEqual(result['queries'][0]['plan_id'], 4)
+        self.assertEqual(result['queries'][0]['avg_duration_ms'], 25.5)
+        self.assertEqual(result['trend'][0]['executions'], 20)
+        self.assertEqual(result['trend'][0]['avg_cpu_ms'], 4.2)
+        self.assertIn('sys.query_store_runtime_stats', cursor.execute.call_args_list[1].args[0])
+
+    def test_query_store_disabled_is_reported_without_failing_collection(self):
+        cursor = MagicMock()
+        cursor.fetchone.return_value = ('OFF', 'OFF', None)
+        result = {'queries': [], 'trend': []}
+        dashboard.SQLServerMonitor({'name': 'SQL'}, {})._collect_query_store(cursor, result)
+        self.assertEqual(result['status'], 'DISABLED')
+        self.assertIn('Enable Query Store', result['reason'])
+        self.assertEqual(cursor.execute.call_count, 1)
+
+    def test_line_charts_escape_labels_and_render_numeric_points(self):
+        chart = dashboard.render_line_chart(
+            '<Warehouse>', [{'hour': '<script>', 'credits': 2.5}], 'credits', 'credits')
+        self.assertIn('role="img"', chart)
+        self.assertIn('&lt;Warehouse&gt;', chart)
+        self.assertIn('&lt;script&gt;', chart)
+        self.assertNotIn('<script>', chart)
+
+    def test_dashboard_renders_snowflake_and_query_store_graphs(self):
+        html = dashboard.generate_html_dashboard([{'name': 'Dev', 'databases': [
+            {'name': 'Snowflake', 'type': 'snowflake', 'status': 'SUCCESS',
+             'activity_trend': [{'hour': '2026-12-05 13:00', 'queries': 4,
+                                 'avg_execution_sec': 3, 'avg_queue_sec': 1,
+                                 'local_spill_gb': 0.1, 'remote_spill_gb': 0.2}],
+             'credit_trend': [{'hour': '2026-12-05 13:00', 'credits': 0.4}]},
+            {'name': 'SQL', 'type': 'sqlserver', 'status': 'SUCCESS',
+             'query_store': {'status': 'SUCCESS',
+                             'trend': [{'hour': '2026-12-05 13:00:00',
+                                        'executions': 8, 'avg_duration_ms': 5,
+                                        'avg_cpu_ms': 2}]}}
+        ]}], {})
+        self.assertIn('Snowflake query volume per hour (24h)', html)
+        self.assertIn('Snowflake warehouse credits per hour (24h)', html)
+        self.assertIn('SQL Server Query Store executions per hour (24h)', html)
+        self.assertIn('SQL Server Query Store average duration per hour (24h)', html)
+        self.assertIn('SQL Server Query Store average CPU per hour (24h)', html)
+        self.assertIn('Snowflake remote spill per hour (24h)', html)
+        self.assertIn('13:00', html)
 
 
 if __name__ == '__main__':
