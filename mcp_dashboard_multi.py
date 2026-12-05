@@ -1138,7 +1138,7 @@ def render_line_chart(title, points, value_key, unit):
             value = float(point[value_key])
         except (KeyError, TypeError, ValueError):
             continue
-        if value >= 0:
+        if math.isfinite(value) and value >= 0:
             valid.append((str(point.get('hour', '')), value))
     if not valid:
         return ''
@@ -1191,10 +1191,13 @@ def render_bar_chart(title, values, unit):
     if not data:
         return ''
     maximum = max(value for _, value in data) or 1
+    def format_value(value):
+        return f'{value:,.4g}' if 0 < value < 0.01 else f'{value:,.2f}'
+
     bars = ''.join(
         f'<div class="bar-row"><span class="bar-label">{escape(label)}</span>'
         f'<span class="bar-track"><span class="bar-fill" style="width:{value / maximum * 100:.2f}%"></span></span>'
-        f'<span>{value:,.2f} {escape(unit)}</span></div>'
+        f'<span>{format_value(value)} {escape(unit)}</span></div>'
         for label, value in data
     )
     return f'<figure class="bar-chart"><figcaption>{escape(title)}</figcaption>{bars}</figure>'
@@ -1207,17 +1210,22 @@ def render_snapshot_graphs(db):
         credits = sorted(db.get('credits', {}).items(), key=lambda item: item[1], reverse=True)
         queries = [(q.get('query_id', 'Unknown'), q.get('execution_ms') / 1000)
                    for q in db.get('expensive_queries', []) if q.get('execution_ms') is not None]
-        return (render_bar_chart('Warehouse credits (24h, top 5)', credits, 'credits') +
-                render_bar_chart('Longest query execution (24h, top 5)', queries, 'sec'))
+        return (
+            (render_bar_chart('Warehouse credits (24h, top 5)', credits, 'credits') or
+             '<div class="chart-empty"><strong>Warehouse credits</strong><p>No credit data collected for the last 24 hours.</p></div>') +
+            (render_bar_chart('Longest query execution (24h, top 5)', queries, 'sec') or
+             '<div class="chart-empty"><strong>Longest queries</strong><p>No query execution data collected for the last 24 hours.</p></div>')
+        )
     if db.get('type') == 'sqlserver':
         storage = db.get('storage', {})
-        return render_bar_chart('Data file storage (snapshot)',
-                                [('Used', storage.get('used_mb')), ('Free', storage.get('free_mb'))], 'MB')
+        return (render_bar_chart('Data file storage (snapshot)',
+                                 [('Used', storage.get('used_mb')), ('Free', storage.get('free_mb'))], 'MB') or
+                '<div class="chart-empty"><strong>Data file storage</strong><p>No storage measurements collected.</p></div>')
     if db.get('type') == 'postgresql':
         connections = db.get('connections', {})
         current, maximum = connections.get('current'), connections.get('max')
         if current is None or maximum is None:
-            return ''
+            return '<div class="chart-empty"><strong>Connection capacity</strong><p>No connection measurements collected.</p></div>'
         return render_bar_chart('Connection capacity (snapshot)',
                                 [('Current', current), ('Remaining', max(maximum - current, 0))], 'connections')
     return ''
@@ -1231,77 +1239,87 @@ def generate_html_dashboard(all_metrics, config, *, setup_html='', setup_script=
 <html>
 <head>
     <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Multi-Environment Monitoring Dashboard</title>
     <style>
         * {{ margin: 0; padding: 0; box-sizing: border-box; }}
-        body {{ font-family: 'Segoe UI', sans-serif; background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); padding: 20px; }}
-        .container {{ max-width: 1600px; margin: 0 auto; }}
-        .header {{ background: white; padding: 20px 30px; border-radius: 10px; margin-bottom: 20px; box-shadow: 0 4px 6px rgba(0,0,0,0.1); }}
-        .header h1 {{ color: #333; margin-bottom: 5px; }}
-        .timestamp {{ color: #666; font-size: 14px; }}
-        .env-section {{ background: white; border-radius: 10px; padding: 20px; margin-bottom: 20px; box-shadow: 0 4px 6px rgba(0,0,0,0.1); }}
-        .env-title {{ font-size: 24px; color: #667eea; border-bottom: 2px solid #667eea; padding-bottom: 10px; margin-bottom: 15px; }}
-        .db-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(350px, 1fr)); gap: 15px; }}
-        .db-card {{ background: #f9fafb; border-radius: 8px; padding: 15px; border-left: 4px solid #667eea; }}
-        .db-card {{ cursor: pointer; }}
-        .db-card.error {{ border-left-color: #ef4444; }}
-        .db-name {{ font-size: 18px; font-weight: bold; color: #333; margin-bottom: 10px; }}
-        .db-details-trigger {{ display: block; border: 0; padding: 0; background: none; color: #3730a3; text-align: left; font: inherit; cursor: pointer; }}
-        .db-details-trigger:hover {{ text-decoration: underline; }}
-        .db-details-trigger:focus-visible, select:focus-visible, .close-details:focus-visible {{ outline: 3px solid #4338ca; outline-offset: 3px; }}
-        .view-details {{ color: #4338ca; font-size: 13px; margin-top: 12px; }}
-        .filters {{ display: flex; align-items: center; gap: 10px; margin-top: 16px; }}
-        .filters select {{ padding: 8px; border: 1px solid #9ca3af; border-radius: 4px; background: white; font: inherit; }}
-        .no-results {{ background: white; padding: 20px; border-radius: 8px; margin-bottom: 15px; }}
+        body {{ font-family: 'Segoe UI', system-ui, sans-serif; color: #17243b; background: #f3f6fb; padding: 28px 20px; }}
+        .container {{ max-width: 1480px; margin: 0 auto; }}
+        .header {{ background: linear-gradient(115deg, #111e37, #253b67); color: #fff; padding: 30px 32px; border-radius: 18px; margin-bottom: 20px; box-shadow: 0 12px 30px #1828461a; }}
+        .eyebrow {{ color: #a9c5fc; font-size: 11px; font-weight: 700; letter-spacing: .13em; text-transform: uppercase; }}
+        .header h1 {{ color: white; font-size: clamp(24px, 3vw, 32px); line-height: 1.2; margin: 9px 0; }}
+        .timestamp {{ color: #c4d2ec; font-size: 13px; }}
+        .env-section {{ margin: 26px 0; }}
+        .env-title {{ font-size: 20px; color: #1c2b43; margin: 0 0 14px; font-weight: 700; }}
+        .db-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 470px), 1fr)); gap: 18px; align-items: start; }}
+        .db-card {{ background: #fff; border: 1px solid #dde5f1; border-top: 4px solid #5478e8; border-radius: 14px; padding: 22px; box-shadow: 0 6px 20px #1d32550b; cursor: pointer; min-width: 0; }}
+        .db-card:hover {{ box-shadow: 0 12px 28px #1d32551a; }}
+        .db-card.error {{ border-top-color: #dc5364; }}
+        .db-name {{ font-size: 20px; font-weight: 700; color: #17243b; margin-bottom: 10px; }}
+        .db-details-trigger {{ display: block; border: 0; padding: 0; background: none; color: #17243b; text-align: left; font: inherit; cursor: pointer; }}
+        .db-details-trigger:hover {{ color: #3156bb; text-decoration: underline; }}
+        .db-details-trigger:focus-visible, select:focus-visible, .close-details:focus-visible {{ outline: 3px solid #406be0; outline-offset: 3px; }}
+        .view-details {{ color: #3156bb; font-size: 13px; font-weight: 700; margin-top: 16px; }}
+        .filters {{ display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin-top: 20px; color: #dce8ff; font-size: 13px; }}
+        .filters select {{ padding: 9px 35px 9px 12px; border: 1px solid #9db1d6; border-radius: 8px; background: white; color: #17243b; font: inherit; }}
+        .no-results {{ background: white; padding: 20px; border-radius: 12px; margin-bottom: 15px; border: 1px solid #dde5f1; }}
         [hidden] {{ display: none !important; }}
-        dialog {{ width: min(800px, 94vw); max-height: 85vh; margin: auto; padding: 24px; border: 0; border-radius: 10px; box-shadow: 0 8px 30px #0005; overflow: auto; }}
-        dialog::backdrop {{ background: #0009; }}
-        .dialog-header {{ display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; margin-bottom: 16px; }}
-        .close-details {{ border: 1px solid #a5b4fc; background: #eef2ff; padding: 8px 12px; border-radius: 4px; cursor: pointer; }}
-        .detail-section {{ border-top: 1px solid #e5e7eb; padding: 14px 0; overflow-wrap: anywhere; }}
-        .detail-section h3 {{ color: #3730a3; margin-bottom: 8px; }}
+        dialog {{ width: min(1080px, 94vw); max-height: 90vh; margin: auto; padding: 28px; border: 0; border-radius: 16px; color: #17243b; box-shadow: 0 20px 60px #101c3680; overflow: auto; }}
+        dialog::backdrop {{ background: #0c1932b3; }}
+        .dialog-header {{ display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; margin-bottom: 22px; }}
+        .dialog-header h2 {{ font-size: 24px; margin: 5px 0; }}
+        .dialog-header p {{ color: #64748b; font-size: 13px; }}
+        .close-details {{ border: 1px solid #cbd6e7; color: #253b67; background: #f7f9fd; padding: 9px 16px; border-radius: 8px; cursor: pointer; font: inherit; }}
+        .detail-section {{ border-top: 1px solid #e6ecf4; padding: 20px 0; overflow-wrap: anywhere; }}
+        .detail-section h3 {{ color: #1c2b43; font-size: 17px; margin-bottom: 10px; }}
+        .section-note {{ color: #64748b; font-size: 13px; line-height: 1.5; margin: 0 0 10px; }}
         .detail-list {{ display: grid; grid-template-columns: minmax(120px, 1fr) 2fr; gap: 8px; }}
-        .detail-list dt {{ font-weight: 600; }}
-        .detail-list dd {{ margin: 0; }}
+        .detail-list dt {{ font-weight: 600; color: #4a5b74; font-size: 13px; }}
+        .detail-list dd {{ margin: 0; font-size: 13px; }}
         .detail-items {{ padding-left: 24px; }}
-        .detail-items > li {{ margin: 8px 0; }}
-        .detail-empty {{ color: #6b7280; }}
-        .trend-chart {{ margin: 12px 0; padding: 12px; border: 1px solid #e5e7eb; border-radius: 6px; }}
-        .trend-chart figcaption {{ font-weight: 600; margin-bottom: 8px; }}
+        .detail-items > li {{ margin: 12px 0; }}
+        .detail-empty {{ color: #64748b; line-height: 1.5; }}
+        .graph-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 430px), 1fr)); gap: 12px; }}
+        .trend-chart {{ margin: 0; padding: 16px; border: 1px solid #e1e9f4; border-radius: 12px; background: #f9fbff; min-width: 0; }}
+        .trend-chart figcaption {{ color: #203450; font-size: 13px; font-weight: 700; margin-bottom: 8px; }}
         .trend-chart svg {{ width: 100%; height: auto; overflow: visible; }}
         .trend-chart line {{ stroke: #9ca3af; stroke-width: 1; }}
-        .trend-chart polyline {{ fill: none; stroke: #4f46e5; stroke-width: 3; }}
-        .trend-chart circle {{ fill: #4f46e5; }}
-        .trend-chart text {{ fill: #4b5563; font: 11px sans-serif; }}
-        .chart-summary {{ color: #4b5563; font-size: 12px; }}
-        .bar-chart {{ margin: 12px 0; padding: 10px; border: 1px solid #d1d5db; border-radius: 6px; }}
-        .bar-chart figcaption {{ font-weight: 600; font-size: 13px; margin-bottom: 8px; }}
-        .bar-row {{ display: grid; grid-template-columns: minmax(70px, 1fr) 2fr auto; align-items: center; gap: 8px; font-size: 12px; margin: 6px 0; }}
+        .trend-chart polyline {{ fill: none; stroke: #5272d9; stroke-width: 3; }}
+        .trend-chart circle {{ fill: #5272d9; }}
+        .trend-chart text {{ fill: #4b5563; font: 17px sans-serif; }}
+        .chart-summary {{ color: #64748b; font-size: 12px; }}
+        .bar-chart, .chart-empty {{ margin: 8px 0; padding: 16px; border: 1px solid #e1e9f4; border-radius: 12px; background: #f9fbff; min-width: 0; }}
+        .bar-chart figcaption, .chart-empty strong {{ color: #203450; font-weight: 700; font-size: 13px; }}
+        .bar-chart figcaption {{ margin-bottom: 12px; }}
+        .chart-empty p {{ color: #64748b; font-size: 13px; margin-top: 7px; line-height: 1.45; }}
+        .bar-row {{ display: grid; grid-template-columns: minmax(70px, 1fr) 2fr auto; align-items: center; gap: 8px; font-size: 12px; margin: 9px 0; }}
         .bar-label {{ overflow-wrap: anywhere; }}
-        .bar-track {{ height: 10px; background: #e5e7eb; border-radius: 5px; }}
-        .bar-fill {{ display: block; height: 100%; background: #4f46e5; border-radius: 5px; }}
+        .bar-track {{ height: 10px; background: #e3eaf5; border-radius: 5px; }}
+        .bar-fill {{ display: block; height: 100%; background: #5272d9; border-radius: 5px; }}
         .db-type {{ display: inline-block; padding: 3px 10px; border-radius: 12px; font-size: 11px; font-weight: bold; margin-bottom: 10px; }}
         .db-type.sqlserver {{ background: #dbeafe; color: #1e40af; }}
         .db-type.snowflake {{ background: #dbeafe; color: #0369a1; }}
         .db-type.postgresql {{ background: #dbeafe; color: #075985; }}
         .db-type.nslookup {{ background: #dcfce7; color: #166534; }}
-        .metric {{ display: flex; justify-content: space-between; padding: 8px 0; border-bottom: 1px solid #e5e7eb; }}
-        .metric-label {{ color: #666; font-size: 13px; }}
-        .metric-value {{ font-weight: bold; color: #333; }}
-        .status-success {{ color: #10b981; }}
-        .status-warning {{ color: #f59e0b; }}
-        .status-error {{ color: #ef4444; }}
+        .metric {{ display: flex; justify-content: space-between; gap: 12px; padding: 10px 0; border-bottom: 1px solid #edf1f7; }}
+        .metric-label {{ color: #607087; font-size: 13px; }}
+        .metric-value {{ font-weight: 700; color: #203450; text-align: right; overflow-wrap: anywhere; }}
+        .status-success {{ color: #087d5d; }}
+        .status-warning {{ color: #a15a06; }}
+        .status-error {{ color: #bb3045; }}
         .badge {{ display: inline-block; padding: 3px 8px; border-radius: 4px; font-size: 11px; font-weight: bold; }}
         .badge-success {{ background: #d1fae5; color: #065f46; }}
         .badge-error {{ background: #fee2e2; color: #991b1b; }}
-        .refresh-info {{ text-align: center; color: white; margin-top: 20px; font-size: 14px; }}
+        .refresh-info {{ text-align: center; color: #64748b; margin: 24px 0; font-size: 13px; }}
+        @media (max-width: 600px) {{ body {{ padding: 12px; }} .header {{ padding: 22px; }} dialog {{ padding: 18px; }} .bar-row {{ grid-template-columns: 1fr; gap: 4px; }} }}
     </style>
 </head>
 <body>
     <div class="container">
         <div class="header">
-            <h1>🖥️ Multi-Environment Database Monitoring Dashboard</h1>
-            <div class="timestamp">Last Updated: {timestamp}</div>
+            <div class="eyebrow">Operations / Overview</div>
+            <h1>Multi-Environment Database Monitoring Dashboard</h1>
+            <div class="timestamp">Last updated: {timestamp} · Open a monitor for graphs and diagnostics</div>
             <div class="filters">
                 <label for="database-type">Category</label>
                 <select id="database-type">
@@ -1490,22 +1508,22 @@ def generate_html_dashboard(all_metrics, config, *, setup_html='', setup_script=
                         <span class="metric-value {'status-success' if label == 'Passed' else 'status-warning'}">{label}</span>
                     </div>
 """
-            html += render_snapshot_graphs(db)
+            snapshot_graphs = render_snapshot_graphs(db)
+            html += snapshot_graphs
             html += """
                     <div class="view-details" aria-hidden="true">View details →</div>
                 </div>
 """
             detail_sections = []
             if db_type in ('sqlserver', 'snowflake', 'postgresql'):
-                if status == 'SUCCESS':
-                    content = (render_detail_value(findings) if findings else
-                               '<p class="detail-empty">No configured performance signals triggered '
-                               'in the collected metrics. This does not guarantee healthy performance.</p>')
-                else:
-                    content = '<p class="detail-empty">Performance diagnosis unavailable because collection failed.</p>'
+                graph_content = (f'<div class="graph-grid">{snapshot_graphs}</div>' if status == 'SUCCESS' else
+                                 '<p class="detail-empty">Graphs are unavailable because collection failed. '
+                                 'Check the error below and refresh the monitor.</p>')
                 detail_sections.append(
-                    '<section class="detail-section"><h3>Performance findings and next steps</h3>'
-                    f'{content}</section>'
+                    '<section class="detail-section"><h3>Graphs at a glance</h3>'
+                    '<p class="section-note">Based on the latest collected data. '
+                    'Snowflake account history can be delayed.</p>'
+                    f'{graph_content}</section>'
                 )
             if db_type == 'snowflake' and status == 'SUCCESS':
                 charts = ''.join((
@@ -1523,12 +1541,17 @@ def generate_html_dashboard(all_metrics, config, *, setup_html='', setup_script=
                                       db.get('credit_trend', []), 'credits', 'credits')
                 ))
                 if charts:
-                    detail_sections.append(
-                        '<section class="detail-section"><h3>24-hour performance graphs</h3>'
-                        f'{charts}</section>'
-                    )
+                    content = f'<div class="graph-grid">{charts}</div>'
+                else:
+                    content = ('<p class="detail-empty">No hourly history was collected. '
+                               'Snowflake ACCOUNT_USAGE data may be delayed; check live validation and refresh later.</p>')
+                detail_sections.append(
+                    '<section class="detail-section"><h3>24-hour performance graphs</h3>'
+                    f'{content}</section>'
+                )
             elif db_type == 'sqlserver' and status == 'SUCCESS':
                 query_store = db.get('query_store', {})
+                charts = ''
                 if query_store.get('status') == 'SUCCESS':
                     charts = ''.join((
                         render_line_chart('SQL Server Query Store executions per hour (24h)',
@@ -1538,11 +1561,24 @@ def generate_html_dashboard(all_metrics, config, *, setup_html='', setup_script=
                         render_line_chart('SQL Server Query Store average CPU per hour (24h)',
                                           query_store.get('trend', []), 'avg_cpu_ms', 'milliseconds')
                     ))
-                    if charts:
-                        detail_sections.append(
-                            '<section class="detail-section"><h3>24-hour performance graphs</h3>'
-                            f'{charts}</section>'
-                        )
+                reason = query_store.get('reason') or 'No Query Store history was collected for the last 24 hours.'
+                content = (f'<div class="graph-grid">{charts}</div>' if charts else
+                           f'<p class="detail-empty">{escape(str(reason))}</p>')
+                detail_sections.append(
+                    '<section class="detail-section"><h3>24-hour performance graphs</h3>'
+                    f'{content}</section>'
+                )
+            if db_type in ('sqlserver', 'snowflake', 'postgresql'):
+                if status == 'SUCCESS':
+                    content = (render_detail_value(findings) if findings else
+                               '<p class="detail-empty">No configured performance signals triggered '
+                               'in the collected metrics. This does not guarantee healthy performance.</p>')
+                else:
+                    content = '<p class="detail-empty">Performance diagnosis unavailable because collection failed.</p>'
+                detail_sections.append(
+                    '<section class="detail-section"><h3>Performance findings and next steps</h3>'
+                    f'{content}</section>'
+                )
             for key, value in db.items():
                 if key in ('name', 'type', 'status'):
                     continue

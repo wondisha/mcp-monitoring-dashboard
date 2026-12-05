@@ -23,12 +23,15 @@ from mcp_dashboard_multi import (
 
 SETUP_HTML = """
 <style>
-    .setup-panel { background: white; padding: 20px; border-radius: 8px; margin-bottom: 15px; }
+    .setup-panel { background: white; padding: 18px 22px; border: 1px solid #dde5f1; border-radius: 14px; margin-bottom: 20px; box-shadow: 0 6px 20px #1d32550b; }
     .setup-actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
-    .setup-panel button, #setup-toggle, #refresh-metrics { padding: 9px 14px; border: 1px solid #4338ca; border-radius: 5px; background: #4338ca; color: white; cursor: pointer; font: inherit; }
+    .setup-panel button, #setup-toggle, #refresh-metrics { padding: 10px 16px; border: 1px solid #3156bb; border-radius: 8px; background: #3156bb; color: white; cursor: pointer; font: inherit; font-size: 13px; font-weight: 600; }
+    .setup-panel button:hover { background: #25459d; }
+    .setup-panel button:disabled { opacity: .6; cursor: wait; }
+    .setup-panel button:focus-visible, .setup-panel input:focus-visible, .setup-panel select:focus-visible { outline: 3px solid #6d8bea; outline-offset: 2px; }
     .setup-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px; margin-top: 15px; }
     .setup-form label { display: block; font-weight: 600; margin-bottom: 4px; }
-    .setup-form input:not([type=checkbox]), .setup-form select { width: 100%; padding: 8px; border: 1px solid #9ca3af; border-radius: 4px; font: inherit; }
+    .setup-form input:not([type=checkbox]), .setup-form select { width: 100%; padding: 9px; border: 1px solid #bcc9da; border-radius: 7px; font: inherit; }
     .setup-form .checkbox { display: flex; align-items: center; gap: 8px; }
     .setup-form .checkbox label { margin: 0; }
     .setup-help { margin-top: 10px; color: #4b5563; }
