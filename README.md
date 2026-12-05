@@ -105,6 +105,28 @@ Select a database card to view its collected details. An empty category means no
 results were collected for that type; configure a target and rerun the monitor to
 add it. Reopening or reloading the HTML alone does not collect new metrics.
 
+### Live validation and graphs
+
+Each database collection opens a fresh connection and runs the monitoring queries.
+The card's **Live validation** result and its detail section show the UTC check
+time, connection result, core collection result, and optional Query Store or
+Snowflake diagnostic availability. **Partial** means core collection succeeded
+but an optional check failed or is disabled; open the card for the reason.
+This tests only the queries actually run, not all possible privileges or the
+accuracy of the database's reported data. For discovery failures before an
+individual connection, the card displays the collection error instead.
+
+The interactive app's **Refresh metrics & validate** button reruns these checks
+using the configured targets and in-memory credentials. It does not poll
+continuously. Report cards show measured snapshots: SQL Server data-file
+used/free space, PostgreSQL connection capacity, and Snowflake top warehouse
+credits and longest query execution times. Open the card for available 24-hour
+trend graphs. Snowflake historical metrics are delayed and account-wide, not
+live activity; warehouse metadata from `SHOW WAREHOUSES` is limited to the
+current role's visibility. Empty charts mean no measurements, not zero activity.
+Configure a Snowflake database (or a role default database) for table clustering
+checks; without a current database, the dashboard reports clustering as unavailable.
+
 ### Performance troubleshooting
 
 Database cards show the number of performance findings; open a card for the

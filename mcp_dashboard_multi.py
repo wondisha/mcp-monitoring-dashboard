@@ -11,10 +11,11 @@ import yaml
 import json
 import argparse
 import logging
+import math
 import webbrowser
 from html import escape
 from dotenv import load_dotenv
-from datetime import datetime
+from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
@@ -70,6 +71,30 @@ class DatabaseMonitor:
         message = str(error)
         return message.replace(password, '[REDACTED]') if password else message
 
+    def _validation(self, metrics, connected):
+        checks = {
+            'checked_at_utc': datetime.now(timezone.utc).isoformat(timespec='seconds'),
+            'connection': 'Connected' if connected else 'Not connected',
+            'core_metrics': 'Passed' if metrics.get('status') == 'SUCCESS' else 'Failed',
+        }
+        if metrics.get('status') != 'SUCCESS':
+            checks['error'] = metrics.get('error', 'Collection did not complete')
+        if metrics.get('type') == 'sqlserver' and connected:
+            store = metrics.get('query_store', {})
+            checks['query_store'] = store.get('status', 'NOT_CHECKED')
+            if store.get('reason'):
+                checks['query_store_detail'] = store['reason']
+        if metrics.get('type') == 'snowflake' and connected:
+            for key, label in (('warehouse_metadata_check', 'warehouse_metadata'),
+                               ('credit_trend_check', 'credit_trend'),
+                               ('clustering', 'clustering')):
+                result = metrics.get(key, {})
+                checks[label] = result.get('status', 'NOT_CHECKED')
+                if result.get('reason'):
+                    checks[label + '_detail'] = result['reason']
+        metrics['live_validation'] = checks
+        return metrics
+
 
 class SQLServerMonitor(DatabaseMonitor):
     """SQL Server monitoring"""
@@ -99,8 +124,8 @@ class SQLServerMonitor(DatabaseMonitor):
     
     def collect_metrics(self):
         if not pyodbc:
-            return {'name': self.name, 'type': 'sqlserver',
-                    'status': 'ERROR', 'error': 'pyodbc not installed'}
+            return self._validation({'name': self.name, 'type': 'sqlserver',
+                    'status': 'ERROR', 'error': 'pyodbc not installed'}, False)
             
         metrics = {
             'name': self.name,
@@ -231,7 +256,7 @@ class SQLServerMonitor(DatabaseMonitor):
             if conn is not None:
                 conn.close()
         
-        return metrics
+        return self._validation(metrics, conn is not None)
 
     def _collect_query_store(self, cursor, result):
         try:
@@ -359,8 +384,8 @@ class SnowflakeMonitor(DatabaseMonitor):
     
     def collect_metrics(self):
         if not snowflake:
-            return {'name': self.name, 'type': 'snowflake',
-                    'status': 'ERROR', 'error': 'snowflake-connector-python not installed'}
+            return self._validation({'name': self.name, 'type': 'snowflake',
+                    'status': 'ERROR', 'error': 'snowflake-connector-python not installed'}, False)
             
         metrics = {
             'name': self.name,
@@ -415,23 +440,29 @@ class SnowflakeMonitor(DatabaseMonitor):
                 }
 
             try:
-                cursor.execute("""
-                    SELECT warehouse_name, warehouse_size, warehouse_type,
-                        min_cluster_count, max_cluster_count, scaling_policy,
-                        auto_suspend, auto_resume, warehouse_owner
-                    FROM SNOWFLAKE.ACCOUNT_USAGE.WAREHOUSES
-                    WHERE deleted_on IS NULL
-                    ORDER BY warehouse_name
-                """)
-                for row in cursor.fetchall():
+                cursor.execute("SHOW WAREHOUSES")
+                columns = {column[0].lower(): index for index, column in enumerate(cursor.description)}
+                fields = ('name', 'size', 'type', 'min_cluster_count', 'max_cluster_count',
+                          'scaling_policy', 'auto_suspend', 'auto_resume', 'owner')
+                missing = [field for field in fields if field not in columns]
+                if missing:
+                    raise ValueError('SHOW WAREHOUSES did not return columns: ' + ', '.join(missing))
+                for values in cursor.fetchall():
+                    row = {field: values[columns[field]] for field in fields}
                     metrics['warehouses'].append({
-                        'name': row[0], 'size': row[1], 'type': row[2],
-                        'min_cluster_count': row[3], 'max_cluster_count': row[4],
-                        'scaling_policy': row[5], 'auto_suspend_seconds': row[6],
-                        'auto_resume': row[7], 'owner': row[8],
-                        **warehouse_stats.pop(row[0], {})
+                        'name': row['name'], 'size': row['size'], 'type': row['type'],
+                        'min_cluster_count': row['min_cluster_count'],
+                        'max_cluster_count': row['max_cluster_count'],
+                        'scaling_policy': row['scaling_policy'],
+                        'auto_suspend_seconds': row['auto_suspend'],
+                        'auto_resume': row['auto_resume'], 'owner': row['owner'],
+                        **warehouse_stats.pop(row['name'], {})
                     })
+                metrics['warehouse_metadata_check'] = {'status': 'SUCCESS',
+                    'scope': 'Warehouses visible to the current role'}
             except Exception as error:
+                metrics['warehouse_metadata_check'] = {
+                    'status': 'NOT_AVAILABLE', 'reason': self._error_message(error)}
                 logging.warning("Snowflake warehouse details %s: %s",
                                 self.name, self._error_message(error))
 
@@ -466,7 +497,10 @@ class SnowflakeMonitor(DatabaseMonitor):
                     {'hour': row[0], 'credits': float(row[1] or 0)}
                     for row in cursor.fetchall()
                 ]
+                metrics['credit_trend_check'] = {'status': 'SUCCESS'}
             except Exception as error:
+                metrics['credit_trend_check'] = {
+                    'status': 'NOT_AVAILABLE', 'reason': self._error_message(error)}
                 logging.warning("Snowflake credit trend %s: %s",
                                 self.name, self._error_message(error))
             
@@ -489,6 +523,10 @@ class SnowflakeMonitor(DatabaseMonitor):
                 })
 
             try:
+                cursor.execute("SELECT CURRENT_DATABASE()")
+                current_database = cursor.fetchone()
+                if not current_database or not current_database[0]:
+                    raise ValueError('No current database; configure a Snowflake database to inspect clustering.')
                 cursor.execute("""
                     SELECT t.table_catalog, t.table_schema, t.table_name,
                         t.clustering_key, t.row_count, t.bytes,
@@ -608,7 +646,7 @@ class SnowflakeMonitor(DatabaseMonitor):
             if conn is not None:
                 conn.close()
         
-        return metrics
+        return self._validation(metrics, conn is not None)
 
 
 class PostgreSQLMonitor(DatabaseMonitor):
@@ -616,8 +654,8 @@ class PostgreSQLMonitor(DatabaseMonitor):
     
     def collect_metrics(self):
         if not psycopg2:
-            return {'name': self.name, 'type': 'postgresql',
-                    'status': 'ERROR', 'error': 'psycopg2 not installed'}
+            return self._validation({'name': self.name, 'type': 'postgresql',
+                    'status': 'ERROR', 'error': 'psycopg2 not installed'}, False)
             
         metrics = {
             'name': self.name,
@@ -729,7 +767,7 @@ class PostgreSQLMonitor(DatabaseMonitor):
             if conn is not None:
                 conn.close()
         
-        return metrics
+        return self._validation(metrics, conn is not None)
 
 
 class NSLookupMonitor(DatabaseMonitor):
@@ -1139,6 +1177,52 @@ def render_line_chart(title, points, value_key, unit):
     )
 
 
+def render_bar_chart(title, values, unit):
+    """Render a bounded, labelled comparison of measured values."""
+    data = []
+    for label, value in values:
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(number) and number >= 0:
+            data.append((str(label), number))
+    data = data[:5]
+    if not data:
+        return ''
+    maximum = max(value for _, value in data) or 1
+    bars = ''.join(
+        f'<div class="bar-row"><span class="bar-label">{escape(label)}</span>'
+        f'<span class="bar-track"><span class="bar-fill" style="width:{value / maximum * 100:.2f}%"></span></span>'
+        f'<span>{value:,.2f} {escape(unit)}</span></div>'
+        for label, value in data
+    )
+    return f'<figure class="bar-chart"><figcaption>{escape(title)}</figcaption>{bars}</figure>'
+
+
+def render_snapshot_graphs(db):
+    if db.get('status') != 'SUCCESS':
+        return ''
+    if db.get('type') == 'snowflake':
+        credits = sorted(db.get('credits', {}).items(), key=lambda item: item[1], reverse=True)
+        queries = [(q.get('query_id', 'Unknown'), q.get('execution_ms') / 1000)
+                   for q in db.get('expensive_queries', []) if q.get('execution_ms') is not None]
+        return (render_bar_chart('Warehouse credits (24h, top 5)', credits, 'credits') +
+                render_bar_chart('Longest query execution (24h, top 5)', queries, 'sec'))
+    if db.get('type') == 'sqlserver':
+        storage = db.get('storage', {})
+        return render_bar_chart('Data file storage (snapshot)',
+                                [('Used', storage.get('used_mb')), ('Free', storage.get('free_mb'))], 'MB')
+    if db.get('type') == 'postgresql':
+        connections = db.get('connections', {})
+        current, maximum = connections.get('current'), connections.get('max')
+        if current is None or maximum is None:
+            return ''
+        return render_bar_chart('Connection capacity (snapshot)',
+                                [('Current', current), ('Remaining', max(maximum - current, 0))], 'connections')
+    return ''
+
+
 def generate_html_dashboard(all_metrics, config, *, setup_html='', setup_script=''):
     """Generate multi-environment HTML dashboard"""
     timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
@@ -1190,6 +1274,12 @@ def generate_html_dashboard(all_metrics, config, *, setup_html='', setup_script=
         .trend-chart circle {{ fill: #4f46e5; }}
         .trend-chart text {{ fill: #4b5563; font: 11px sans-serif; }}
         .chart-summary {{ color: #4b5563; font-size: 12px; }}
+        .bar-chart {{ margin: 12px 0; padding: 10px; border: 1px solid #d1d5db; border-radius: 6px; }}
+        .bar-chart figcaption {{ font-weight: 600; font-size: 13px; margin-bottom: 8px; }}
+        .bar-row {{ display: grid; grid-template-columns: minmax(70px, 1fr) 2fr auto; align-items: center; gap: 8px; font-size: 12px; margin: 6px 0; }}
+        .bar-label {{ overflow-wrap: anywhere; }}
+        .bar-track {{ height: 10px; background: #e5e7eb; border-radius: 5px; }}
+        .bar-fill {{ display: block; height: 100%; background: #4f46e5; border-radius: 5px; }}
         .db-type {{ display: inline-block; padding: 3px 10px; border-radius: 12px; font-size: 11px; font-weight: bold; margin-bottom: 10px; }}
         .db-type.sqlserver {{ background: #dbeafe; color: #1e40af; }}
         .db-type.snowflake {{ background: #dbeafe; color: #0369a1; }}
@@ -1388,6 +1478,19 @@ def generate_html_dashboard(all_metrics, config, *, setup_html='', setup_script=
                         <span class="metric-value status-warning">{len(findings)}</span>
                     </div>
 """
+            validation = db.get('live_validation')
+            if validation:
+                optional = [validation.get(key) for key in ('query_store', 'warehouse_metadata', 'credit_trend', 'clustering')
+                            if key in validation]
+                label = ('Failed' if validation['core_metrics'] == 'Failed' else
+                         'Partial' if any(value != 'SUCCESS' for value in optional) else 'Passed')
+                html += f"""
+                    <div class="metric">
+                        <span class="metric-label">Live validation</span>
+                        <span class="metric-value {'status-success' if label == 'Passed' else 'status-warning'}">{label}</span>
+                    </div>
+"""
+            html += render_snapshot_graphs(db)
             html += """
                     <div class="view-details" aria-hidden="true">View details →</div>
                 </div>
