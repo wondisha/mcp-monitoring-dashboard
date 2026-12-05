@@ -1,0 +1,107 @@
+# MCP Monitoring Dashboard
+
+A Python monitoring dashboard for SQL Server, Snowflake, PostgreSQL, and DNS endpoints across development, QA, and production environments. It generates a portable HTML report for scheduled, read-only monitoring jobs.
+
+## Supported targets
+
+- SQL Server sessions, storage, performance counters, and index health
+- Snowflake warehouse activity, credit usage, storage, spills, and active queries
+- PostgreSQL connections, cache hit ratio, long-running queries, and replica lag
+- DNS/NSLookup resolution and IP change detection
+
+## Requirements
+
+- Python 3.9 or newer
+- ODBC Driver 17 for SQL Server
+- PostgreSQL client libraries, only if using PostgreSQL targets
+- Network access and read-only service accounts for each target
+
+## Installation
+
+```bash
+python -m venv .venv
+
+# Linux/macOS
+source .venv/bin/activate
+
+# Windows PowerShell
+.venv\Scripts\Activate.ps1
+
+python -m pip install --upgrade pip
+python -m pip install -r requirements_monitoring.txt
+python mcp_dashboard_multi.py --help
+```
+
+## Configuration
+
+Edit `monitoring_environments.yaml` for target hosts, databases, environment names, output location, and thresholds.
+
+Password values should use environment-variable references:
+
+```yaml
+password: "${SQL_PROD_PASSWORD}"
+```
+
+Set credentials in the current shell:
+
+```bash
+export SQL_PROD_PASSWORD='...'
+export SNOWFLAKE_PROD_PASSWORD='...'
+export POSTGRES_PROD_PASSWORD='...'
+```
+
+PowerShell:
+
+```powershell
+$env:SQL_PROD_PASSWORD = '...'
+$env:SNOWFLAKE_PROD_PASSWORD = '...'
+$env:POSTGRES_PROD_PASSWORD = '...'
+```
+
+Use a secret manager or workload identity for production where available. Never commit populated `.env` files or credentials.
+
+## Run
+
+```bash
+python mcp_dashboard_multi.py --env prod --no-browser
+python mcp_dashboard_multi.py --env dev,qa --no-browser
+python mcp_dashboard_multi.py --env all --no-browser
+```
+
+The HTML report is written to `monitoring_dashboard.html` by default. Use `--config <path>` to select another YAML file and `--debug` for verbose logging.
+
+For scheduled execution, keep the working directory stable and ensure the service account can write the output file and log directory.
+
+## Legacy single-dashboard script
+
+`mcp_dashboard_web.py` is a SQL Server and Snowflake-only report generator retained for compatibility. It requires:
+
+```text
+SNOWFLAKE_ACCOUNT
+SNOWFLAKE_USER
+SNOWFLAKE_PASSWORD
+SNOWFLAKE_WAREHOUSE
+```
+
+Run it with:
+
+```bash
+python mcp_dashboard_web.py
+```
+
+## Security and operations
+
+- Use read-only monitoring accounts with no interactive or administrative rights.
+- Restrict YAML and report access to authorized operators.
+- Use TLS/SSL for database connections; production PostgreSQL should use `verify-full`.
+- Encrypt and centrally manage secrets; rotate credentials after exposure.
+- Monitor collection failures rather than assuming a missing metric means success.
+- Test connectivity, permissions, output writes, and scheduled execution in QA before production.
+
+## Validation
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+Before a release, run secret scanning and remove any findings. The exposed credential documented in historical Git commits must be rotated and removed from repository history.

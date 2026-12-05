@@ -12,9 +12,12 @@ import json
 import argparse
 import logging
 import webbrowser
+from dotenv import load_dotenv
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+
+load_dotenv()
 
 # Database connectors
 try:
@@ -46,6 +49,17 @@ class DatabaseMonitor:
     def collect_metrics(self):
         """Override in subclass"""
         raise NotImplementedError
+
+    def _get_password(self):
+        """Resolve a password or a required ${ENV_VAR} reference."""
+        password = self.config.get('password', '')
+        if password.startswith('${') and password.endswith('}'):
+            env_var = password[2:-1]
+            value = os.environ.get(env_var)
+            if not value:
+                raise ValueError(f"Required environment variable {env_var} is not set")
+            return value
+        return password
 
 
 class SQLServerMonitor(DatabaseMonitor):
@@ -180,7 +194,10 @@ class SQLServerMonitor(DatabaseMonitor):
         password = self.config.get('password', '')
         if password.startswith('${') and password.endswith('}'):
             env_var = password[2:-1]
-            return os.environ.get(env_var, '')
+            value = os.environ.get(env_var)
+            if not value:
+                raise ValueError(f"Required environment variable {env_var} is not set")
+            return value
         return password
 
 
@@ -311,7 +328,10 @@ class SnowflakeMonitor(DatabaseMonitor):
         password = self.config.get('password', '')
         if password.startswith('${') and password.endswith('}'):
             env_var = password[2:-1]
-            return os.environ.get(env_var, '')
+            value = os.environ.get(env_var)
+            if not value:
+                raise ValueError(f"Required environment variable {env_var} is not set")
+            return value
         return password
 
 
@@ -427,7 +447,10 @@ class PostgreSQLMonitor(DatabaseMonitor):
         password = self.config.get('password', '')
         if password.startswith('${') and password.endswith('}'):
             env_var = password[2:-1]
-            return os.environ.get(env_var, '')
+            value = os.environ.get(env_var)
+            if not value:
+                raise ValueError(f"Required environment variable {env_var} is not set")
+            return value
         return password
 
 
@@ -538,8 +561,75 @@ class NSLookupMonitor(DatabaseMonitor):
 
 def load_config(config_file):
     """Load YAML configuration"""
-    with open(config_file, 'r') as f:
-        return yaml.safe_load(f)
+    with open(config_file, 'r', encoding='utf-8') as f:
+        config = yaml.safe_load(f)
+    validate_config(config)
+    return config
+
+
+def validate_config(config):
+    """Validate configuration shape and reject unsafe placeholder credentials."""
+    if not isinstance(config, dict) or not isinstance(config.get('environments'), dict):
+        raise ValueError("Configuration must contain an 'environments' mapping")
+
+    required = {
+        'sqlserver': ('server', 'database'),
+        'snowflake': ('account', 'user', 'password', 'warehouse'),
+        'postgresql': ('host', 'database', 'user', 'password'),
+        'nslookup': ('hostname',),
+    }
+    placeholder_markers = (
+        'YOUR_',
+        'PROD-SQL',
+        'QA-SQL',
+        'company.local',
+        'prod-postgres',
+        'qa-postgres',
+        'DR-SQL',
+    )
+
+    for env_name, env_config in config['environments'].items():
+        if not isinstance(env_config, dict):
+            raise ValueError(f"Environment '{env_name}' must be a mapping")
+        databases = env_config.get('databases')
+        if not isinstance(databases, list):
+            raise ValueError(f"Environment '{env_name}' must contain a databases list")
+
+        for db_config in databases:
+            db_type = db_config.get('type')
+            if db_type not in required:
+                raise ValueError(f"Unsupported database type '{db_type}'")
+            missing = [key for key in required[db_type] if not db_config.get(key)]
+            if missing:
+                raise ValueError(
+                    f"{db_config.get('name', db_type)} is missing: {', '.join(missing)}"
+                )
+
+            if db_type in ('sqlserver', 'snowflake', 'postgresql'):
+                password = db_config.get('password')
+                if password and not (
+                    password.startswith('${') and password.endswith('}')
+                ):
+                    raise ValueError(
+                        f"{db_config.get('name', db_type)} must reference an environment variable"
+                    )
+                if password:
+                    env_var = password[2:-1]
+                    if not os.environ.get(env_var):
+                        raise ValueError(
+                            f"Required environment variable {env_var} is not set"
+                        )
+
+            serialized = str(db_config)
+            if any(marker in serialized for marker in placeholder_markers):
+                raise ValueError(
+                    f"{db_config.get('name', db_type)} contains a placeholder "
+                    "host, account, or credential; configure it before running"
+                )
+
+    dashboard = config.get('dashboard', {})
+    if not isinstance(dashboard, dict):
+        raise ValueError("Configuration 'dashboard' must be a mapping")
 
 
 def collect_environment_metrics(env_name, env_config, thresholds):
@@ -828,6 +918,9 @@ def main():
     except FileNotFoundError:
         logging.error(f"Config file not found: {args.config}")
         sys.exit(1)
+    except (yaml.YAMLError, ValueError) as e:
+        logging.error(f"Invalid configuration: {e}")
+        sys.exit(1)
     
     # Determine which environments to monitor
     if args.env.lower() == 'all':
@@ -837,6 +930,7 @@ def main():
     
     # Collect metrics
     all_metrics = []
+    has_collection_errors = False
     for env_name in envs_to_monitor:
         if env_name not in config['environments']:
             logging.warning(f"Environment '{env_name}' not found in config")
@@ -849,6 +943,10 @@ def main():
         
         metrics = collect_environment_metrics(env_name, env_config, config.get('thresholds', {}))
         all_metrics.append(metrics)
+        has_collection_errors = has_collection_errors or any(
+            database.get('status') == 'ERROR'
+            for database in metrics.get('databases', [])
+        )
     
     # Generate dashboard
     logging.info("Generating HTML dashboard...")
@@ -856,6 +954,7 @@ def main():
     
     output_file = config.get('dashboard', {}).get('output_file', 'monitoring_dashboard.html')
     output_path = Path(output_file).resolve()
+    output_path.parent.mkdir(parents=True, exist_ok=True)
     
     with open(output_path, 'w', encoding='utf-8') as f:
         f.write(html)
@@ -868,6 +967,9 @@ def main():
         webbrowser.open(f'file://{output_path}')
     
     logging.info("Dashboard generation complete")
+
+    if has_collection_errors:
+        sys.exit(1)
 
 
 if __name__ == '__main__':

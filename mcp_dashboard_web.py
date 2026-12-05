@@ -7,10 +7,20 @@ Generates an interactive HTML dashboard with charts and graphs
 
 import sys
 import io
-import pyodbc
-import snowflake.connector
+import os
+try:
+    import pyodbc
+except ImportError:
+    pyodbc = None
+try:
+    import snowflake.connector
+except ImportError:
+    snowflake = None
 from datetime import datetime
 import json
+from dotenv import load_dotenv
+
+load_dotenv()
 
 # Windows UTF-8 encoding fix
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8')
@@ -19,10 +29,10 @@ sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8')
 SQL_SERVER = 'TECHPC'
 SQL_DATABASE = 'AdventureWorksDW2020'
 
-SNOWFLAKE_ACCOUNT = 'EEJRNQB-JM98615'
-SNOWFLAKE_USER = 'sfuser'
-SNOWFLAKE_PASSWORD = 'REDACTED'
-SNOWFLAKE_WAREHOUSE = 'COMPUTE_WH'
+SNOWFLAKE_ACCOUNT = os.environ.get('SNOWFLAKE_ACCOUNT', '')
+SNOWFLAKE_USER = os.environ.get('SNOWFLAKE_USER', '')
+SNOWFLAKE_PASSWORD = os.environ.get('SNOWFLAKE_PASSWORD', '')
+SNOWFLAKE_WAREHOUSE = os.environ.get('SNOWFLAKE_WAREHOUSE', '')
 
 def collect_sql_server_metrics():
     """Collect metrics from SQL Server"""
@@ -33,6 +43,11 @@ def collect_sql_server_metrics():
         'index_health': [],
         'top_queries': []
     }
+
+    if not pyodbc:
+        metrics['status'] = 'ERROR'
+        metrics['error'] = 'pyodbc is not installed'
+        return metrics
     
     try:
         conn_str = f'DRIVER={{ODBC Driver 17 for SQL Server}};SERVER={SQL_SERVER};DATABASE={SQL_DATABASE};Trusted_Connection=yes;'
@@ -158,6 +173,11 @@ def collect_snowflake_metrics():
         'queries': {},
         'spill': {}
     }
+
+    if not snowflake:
+        metrics['status'] = 'ERROR'
+        metrics['error'] = 'snowflake-connector-python is not installed'
+        return metrics
     
     try:
         conn = snowflake.connector.connect(
@@ -926,6 +946,26 @@ def generate_html_dashboard(sql_metrics, sf_metrics):
 
 def main():
     """Main function"""
+    missing_dependencies = []
+    if not pyodbc:
+        missing_dependencies.append('pyodbc')
+    if not snowflake:
+        missing_dependencies.append('snowflake-connector-python')
+    if missing_dependencies:
+        print(f"Missing Python dependencies: {', '.join(missing_dependencies)}")
+        raise SystemExit(2)
+
+    missing = [
+        name for name, value in {
+            'SNOWFLAKE_ACCOUNT': SNOWFLAKE_ACCOUNT,
+            'SNOWFLAKE_USER': SNOWFLAKE_USER,
+            'SNOWFLAKE_PASSWORD': SNOWFLAKE_PASSWORD,
+        }.items() if not value
+    ]
+    if missing:
+        print(f"Missing required environment variables: {', '.join(missing)}")
+        raise SystemExit(2)
+
     print("Collecting metrics from SQL Server...")
     sql_metrics = collect_sql_server_metrics()
     
@@ -936,7 +976,7 @@ def main():
     html = generate_html_dashboard(sql_metrics, sf_metrics)
     
     # Save HTML file
-    output_file = "D:/Resume/monitoring_dashboard.html"
+    output_file = "monitoring_dashboard.html"
     with open(output_file, 'w', encoding='utf-8') as f:
         f.write(html)
     

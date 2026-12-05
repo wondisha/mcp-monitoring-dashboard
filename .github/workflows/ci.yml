@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements_monitoring.txt
+      - name: Install ODBC and Python dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y unixodbc unixodbc-dev
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements_monitoring.txt
+      - name: Compile
+        run: python -m compileall -q mcp_dashboard_multi.py mcp_dashboard_web.py
+      - name: Test
+        run: python -m unittest discover -s tests -v
+      - name: Validate configuration syntax
+        run: python -c "import yaml; yaml.safe_load(open('monitoring_environments.yaml', encoding='utf-8'))"

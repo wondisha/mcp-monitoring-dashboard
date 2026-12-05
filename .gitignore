@@ -46,9 +46,6 @@ monitoring_logs/
 monitoring_dashboard.html
 test_monitoring_dashboard.html
 
-# Test files
-test_*.py
-
 # Environment variables
 .env
 .env.local

@@ -207,7 +207,7 @@ environments:
 # Dashboard Settings
 dashboard:
   refresh_interval: 300  # seconds (5 minutes)
-  output_file: "D:/Resume/monitoring_dashboard.html"
+  output_file: "monitoring_dashboard.html"
   open_browser: true
   timezone: "UTC"
   
