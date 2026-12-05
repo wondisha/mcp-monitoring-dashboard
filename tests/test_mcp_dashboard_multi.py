@@ -181,7 +181,7 @@ class SQLDiscoveryTests(unittest.TestCase):
 
     def test_collection_uses_database_totals_and_closes_connection(self):
         self.cursor.fetchone.side_effect = [(4, 1, 3, 0), (200.0, 100.0, 0)]
-        self.cursor.fetchall.side_effect = [[], []]
+        self.cursor.fetchall.side_effect = [[], [], [(12, 14, 'LCK_M_S', 2000, 3000)]]
         with patch.object(dashboard, 'pyodbc', self.driver):
             result = dashboard.SQLServerMonitor(self.config, {}).collect_metrics()
         self.assertEqual(result['status'], 'SUCCESS')
@@ -189,6 +189,8 @@ class SQLDiscoveryTests(unittest.TestCase):
         self.assertIn('SUM(size', self.cursor.execute.call_args_list[1].args[0])
         self.assertIn("s.program_name <> 'MCP Monitoring Dashboard'",
                       self.cursor.execute.call_args_list[0].args[0])
+        self.assertEqual(result['blocked_requests'][0]['blocking_session_id'], 14)
+        self.assertIn('database_id = DB_ID()', self.cursor.execute.call_args_list[4].args[0])
         self.conn.close.assert_called_once()
 
     def test_missing_storage_information_is_an_error(self):
@@ -204,7 +206,7 @@ class SQLDiscoveryTests(unittest.TestCase):
         second_conn = MagicMock()
         second_cursor = second_conn.cursor.return_value
         second_cursor.fetchone.side_effect = [(4, 1, 3, 0), (200.0, 100.0, 0)]
-        second_cursor.fetchall.side_effect = [[], []]
+        second_cursor.fetchall.side_effect = [[], [], []]
         self.driver.connect.side_effect = [self.conn, RuntimeError('access denied'), second_conn]
         with patch.object(dashboard, 'pyodbc', self.driver):
             results = dashboard.SQLServerMonitor(self.config, {}).collect_discovered_databases()
@@ -254,6 +256,79 @@ class SQLDiscoveryTests(unittest.TestCase):
         self.assertIn('Sessions (instance-wide)', html)
         self.assertIn('&lt;script&gt;alert(1)&lt;/script&gt;', html)
         self.assertNotIn('<script>alert(1)</script>', html)
+
+
+class PerformanceDiagnosticsTests(unittest.TestCase):
+    def test_findings_use_thresholds_and_show_actionable_details(self):
+        sql = {'type': 'sqlserver', 'status': 'SUCCESS',
+               'sessions': {'blocked': 2}, 'performance': {'page_life_expectancy': 100}}
+        pg = {'type': 'postgresql', 'status': 'SUCCESS',
+              'connections': {'usage_pct': 92}, 'cache_hit_ratio': None,
+              'long_queries': [{'duration_sec': 900, 'blocking_pids': [42]}]}
+        sf = {'type': 'snowflake', 'status': 'SUCCESS',
+              'spill': {'local_gb': 0, 'remote_gb': 0.2},
+              'expensive_queries': [{'query_id': '<id>', 'queue_ms': 70000}]}
+        config = {'thresholds': {'sqlserver': {'blocked_sessions_max': 1},
+                                 'postgresql': {'long_query_critical_sec': 600}}}
+        self.assertEqual([x['severity'] for x in dashboard.performance_findings(sql, config['thresholds'])],
+                         ['Critical', 'Warning'])
+        self.assertEqual([x['severity'] for x in dashboard.performance_findings(pg, config['thresholds'])],
+                         ['Warning', 'Critical'])
+        self.assertEqual([x['severity'] for x in dashboard.performance_findings(sf, config['thresholds'])],
+                         ['Critical', 'Warning'])
+        html = dashboard.generate_html_dashboard([{'name': 'Dev', 'databases': [sql, pg, sf]}], config)
+        self.assertIn('Performance findings and next steps', html)
+        self.assertIn('blocking PIDs', html)
+        self.assertIn('Not available', html)
+        self.assertIn('&lt;id&gt;', html)
+
+    def test_missing_data_and_failed_collection_are_not_reported_as_healthy(self):
+        self.assertEqual(dashboard.performance_findings(
+            {'type': 'postgresql', 'status': 'SUCCESS', 'cache_hit_ratio': None}, {}), [])
+        html = dashboard.generate_html_dashboard([{'name': 'Dev', 'databases': [
+            {'type': 'postgresql', 'status': 'ERROR', 'error': 'permission denied'}
+        ]}], {})
+        self.assertIn('Performance diagnosis unavailable because collection failed', html)
+
+    def test_postgresql_collection_includes_blockers_and_handles_empty_cache(self):
+        conn = MagicMock()
+        cursor = conn.cursor.return_value
+        cursor.fetchone.side_effect = [
+            {'max_conn': 100, 'current_conn': 5, 'active_conn': 1, 'idle_conn': 4, 'waiting_conn': 1},
+            {'hit_ratio': None, 'size': '10 MB'},
+        ]
+        cursor.fetchall.return_value = [{
+            'pid': 5, 'duration_sec': 80, 'state': 'active', 'wait_event_type': 'Lock',
+            'wait_event': 'relation', 'blocking_pids': [7], 'query_preview': 'select 1',
+        }]
+        driver = SimpleNamespace(connect=MagicMock(return_value=conn))
+        with patch.object(dashboard, 'psycopg2', driver), \
+             patch.object(dashboard, 'RealDictCursor', None, create=True):
+            result = dashboard.PostgreSQLMonitor(
+                {'name': 'PG', 'host': 'db', 'database': 'app', 'user': 'monitor',
+                 'password': 'test'}, {'long_query_warning_sec': 60}).collect_metrics()
+        self.assertEqual(result['status'], 'SUCCESS')
+        self.assertIsNone(result['cache_hit_ratio'])
+        self.assertEqual(result['long_queries'][0]['blocking_pids'], [7])
+        self.assertEqual(cursor.execute.call_args.args[1], (60,))
+        self.assertIn('datname = current_database()', cursor.execute.call_args.args[0])
+        conn.close.assert_called_once()
+
+    def test_snowflake_collects_query_ids_and_queue_details(self):
+        conn = MagicMock()
+        cursor = conn.cursor.return_value
+        cursor.fetchall.side_effect = [[], [], [], [('id-1', 'WH', 'DB', 'SUCCESS',
+                                                     120000, 70000, 0, 100)]]
+        cursor.fetchone.side_effect = [(0,), (0, None, None)]
+        driver = SimpleNamespace(connector=SimpleNamespace(connect=MagicMock(return_value=conn)))
+        with patch.object(dashboard, 'snowflake', driver):
+            result = dashboard.SnowflakeMonitor(
+                {'name': 'SF', 'user': 'monitor', 'password': 'test',
+                 'account': 'account'}, {}).collect_metrics()
+        self.assertEqual(result['status'], 'SUCCESS')
+        self.assertEqual(result['expensive_queries'][0]['query_id'], 'id-1')
+        self.assertEqual(result['expensive_queries'][0]['queue_ms'], 70000)
+        conn.close.assert_called_once()
 
 
 if __name__ == '__main__':

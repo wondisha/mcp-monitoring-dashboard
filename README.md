@@ -105,6 +105,33 @@ Select a database card to view its collected details. An empty category means no
 results were collected for that type; configure a target and rerun the monitor to
 add it. Reopening or reloading the HTML alone does not collect new metrics.
 
+### Performance troubleshooting
+
+Database cards show the number of performance findings; open a card for the
+observations, thresholds, suggested investigation steps, and collected details.
+These are investigation leads, not confirmed root causes. They use the SQL Server
+blocked-session and page-life thresholds, PostgreSQL connection, cache and long-query
+thresholds, and Snowflake spill and queue thresholds in the YAML configuration.
+Missing measurements are not treated as healthy; a collection error makes diagnosis
+unavailable. The report is a snapshot, not continuous monitoring.
+
+SQL Server blocking counts and page life are instance-wide; up to 10 blocked
+requests for the connected database include session IDs, blocker IDs and wait types.
+Cached top-query CPU, elapsed time and reads are cumulative, not per-second rates.
+PostgreSQL shows up to 10 long-running queries in the connected database, including
+wait events and blocking PIDs; the configured warning threshold sets the minimum
+duration. Full activity details for other users require appropriate PostgreSQL
+monitoring privileges, such as `pg_read_all_stats`. An unavailable cache ratio
+means no cache sample, not a 0% hit rate.
+
+Snowflake shows up to 10 longest queries in the last hour, with query IDs, warehouse,
+elapsed and overload queue times, and spill bytes. Queue findings only cover this
+sample; use Query History and query profiles for a complete investigation.
+Snowflake `ACCOUNT_USAGE` views are account-wide and can be delayed, so these are
+not real-time measurements; the monitoring role needs access to those views.
+Review the corresponding database permissions and restrict report access: query
+previews and operational identifiers may contain sensitive information.
+
 ### Interactive local setup
 
 On the machine running the monitors, start the local app:
