@@ -126,7 +126,15 @@ trend graphs. Snowflake historical metrics are delayed and account-wide, not
 live activity; warehouse metadata from `SHOW WAREHOUSES` is limited to the
 current role's visibility. Empty charts mean no measurements, not zero activity.
 Configure a Snowflake database (or a role default database) for table clustering
-checks; without a current database, the dashboard reports clustering as unavailable.
+checks; without a current database, the dashboard reports **Table clustering**
+as unavailable and validation as **Partial**. This concerns table clustering keys,
+not warehouse multi-cluster settings. Warehouse size and minimum/maximum cluster
+configuration are collected separately with `SHOW WAREHOUSES` and do not require
+a current database. Open the card to see validation reasons and warehouse
+configuration at the top; access to other optional checks can also cause Partial.
+To enable table clustering diagnostics, set the monitor's `database` to an
+accessible Snowflake database (or use a role with a current default database),
+then refresh. Configure the relevant `ACCOUNT_USAGE` permissions as needed.
 
 The Snowflake card lists each unavailable optional check and its reason directly
 under **Partial**. “No configured performance signals triggered” is a separate
