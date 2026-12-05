@@ -276,6 +276,51 @@ class SQLDiscoveryTests(unittest.TestCase):
 
 
 class PerformanceDiagnosticsTests(unittest.TestCase):
+    def test_slow_query_findings_use_configured_thresholds_and_query_ids(self):
+        sql = {'type': 'sqlserver', 'status': 'SUCCESS', 'query_store': {
+            'status': 'SUCCESS', 'queries': [
+                {'query_id': 9, 'plan_id': 4, 'avg_duration_ms': 1200},
+                {'query_id': 10, 'plan_id': 5, 'avg_duration_ms': 499}]}}
+        sf = {'type': 'snowflake', 'status': 'SUCCESS', 'credits': {'WH': 12},
+              'expensive_queries': [{'query_id': '<qid>', 'warehouse': 'WH',
+                                     'execution_ms': 61000, 'queue_overload_ms': 0}]}
+        limits = {'sqlserver': {'query_store_avg_duration_warning_ms': 500},
+                  'snowflake': {'query_execution_warning_sec': 60, 'credit_daily_max': 10}}
+        sql_findings = dashboard.performance_findings(sql, limits)
+        sf_findings = dashboard.performance_findings(sf, limits)
+        self.assertIn('query 9, plan 4', sql_findings[0]['observation'])
+        self.assertEqual(len(sf_findings), 2)
+        self.assertIn('<qid>', sf_findings[0]['observation'])
+        html = dashboard.generate_html_dashboard([{'name': 'Dev', 'databases': [sql, sf]}],
+                                                  {'thresholds': limits})
+        self.assertIn('&lt;qid&gt;', html)
+        self.assertNotIn('<qid>', html)
+        self.assertIn('Suggested next steps:', html)
+        self.assertIn('finding finding-warning', html)
+        self.assertIn('performance findings', html)
+
+    def test_missing_data_is_not_a_slow_query_and_optional_failures_have_guidance(self):
+        sql = {'type': 'sqlserver', 'status': 'SUCCESS',
+               'query_store': {'status': 'DISABLED'}}
+        findings = dashboard.performance_findings(sql, {})
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]['severity'], 'Info')
+        self.assertIn('before enabling', findings[0]['next_steps'])
+        sf = {'type': 'snowflake', 'status': 'SUCCESS',
+              'clustering': {'status': 'NOT_AVAILABLE'},
+              'expensive_queries': [{'execution_ms': None}]}
+        findings = dashboard.performance_findings(sf, {})
+        self.assertEqual(len(findings), 1)
+        self.assertIn('Clustering diagnostics', findings[0]['observation'])
+        self.assertIn('current database', findings[0]['next_steps'])
+
+    def test_replica_timestamp_warning_explains_idle_primary(self):
+        pg = {'type': 'postgresql', 'status': 'SUCCESS',
+              'replication': {'lag_seconds': 301}}
+        findings = dashboard.performance_findings(pg, {})
+        self.assertEqual(findings[0]['severity'], 'Critical')
+        self.assertIn('idle', findings[0]['next_steps'])
+
     def test_findings_use_thresholds_and_show_actionable_details(self):
         sql = {'type': 'sqlserver', 'status': 'SUCCESS',
                'sessions': {'blocked': 2}, 'performance': {'page_life_expectancy': 100}}
