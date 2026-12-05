@@ -176,8 +176,25 @@ On the machine running the monitors, start the local app:
 python mcp_dashboard_app.py --config monitoring_wondi.yaml --env dev
 ```
 
+If the dashboard still shows the old design or a **Refresh metrics** button
+without **& validate**, the running app is using an older copy of the code.
+Stop it with Ctrl+C, update the checkout, and start it again:
+
+```powershell
+git status --short
+git pull --ff-only origin main
+python mcp_dashboard_app.py --config monitoring_wondi.yaml --env dev
+```
+
+Run these commands in the repository directory on the dashboard machine, and
+use your own configuration path and environment if different. Resolve any
+local changes before pulling; do not overwrite them. Restarting clears
+monitors and credentials added through the form, so add them again. Open the
+new URL printed by the app. A browser refresh alone does not update the Python
+code running on the server.
+
 Select a category and enter the requested connection information to add a monitor.
-Use **Add monitor** to add another target and **Refresh metrics** to collect again.
+Use **Add monitor** to add another target and **Refresh metrics & validate** to collect again.
 Windows Authentication uses the Windows account running the app; SQL Authentication
 requires a username and password. SQL Server TLS verification is selected by default;
 the server must have a trusted certificate matching its hostname. Added monitors and entered credentials exist only

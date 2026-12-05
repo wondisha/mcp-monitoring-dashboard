@@ -485,6 +485,28 @@ class PerformanceDiagnosticsTests(unittest.TestCase):
         self.assertIn('80.00 connections', html)
         self.assertNotIn('<query>', html)
 
+    def test_graphs_are_first_in_details_and_empty_states_explain_missing_data(self):
+        html = dashboard.generate_html_dashboard([{'name': 'Dev', 'databases': [
+            {'name': 'SF', 'type': 'snowflake', 'status': 'SUCCESS',
+             'credits': {'WH': 0.0005}, 'expensive_queries': []},
+            {'name': 'SQL', 'type': 'sqlserver', 'status': 'SUCCESS',
+             'query_store': {'status': 'DISABLED', 'reason': 'Query Store disabled'}},
+        ]}], {})
+        dialog = html.split('<dialog id="database-details-0-0"')[1].split('</dialog>')[0]
+        self.assertLess(dialog.index('Graphs at a glance'), dialog.index('Performance findings and next steps'))
+        self.assertIn('Warehouse credits (24h, top 5)', dialog)
+        self.assertIn('0.0005 credits', dialog)
+        self.assertIn('No query execution data collected', dialog)
+        self.assertIn('No hourly history was collected', dialog)
+        self.assertIn('Query Store disabled', html)
+
+    def test_failed_collection_explains_graph_unavailability(self):
+        html = dashboard.generate_html_dashboard([{'name': 'Dev', 'databases': [
+            {'name': 'SF', 'type': 'snowflake', 'status': 'ERROR', 'error': 'Access denied'}
+        ]}], {})
+        self.assertIn('Graphs are unavailable because collection failed', html)
+        self.assertIn('Access denied', html)
+
 
 if __name__ == '__main__':
     unittest.main()
