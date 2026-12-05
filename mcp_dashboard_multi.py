@@ -54,13 +54,21 @@ class DatabaseMonitor:
     def _get_password(self):
         """Resolve a password or a required ${ENV_VAR} reference."""
         password = self.config.get('password', '')
-        if password.startswith('${') and password.endswith('}'):
+        if not self.config.get('password_is_literal') and password.startswith('${') and password.endswith('}'):
             env_var = password[2:-1]
             value = os.environ.get(env_var)
             if not value:
                 raise ValueError(f"Required environment variable {env_var} is not set")
             return value
         return password
+
+    def _error_message(self, error):
+        password = self.config.get('password', '')
+        if (isinstance(password, str) and not self.config.get('password_is_literal') and
+                password.startswith('${') and password.endswith('}')):
+            password = os.environ.get(password[2:-1], '')
+        message = str(error)
+        return message.replace(password, '[REDACTED]') if password else message
 
 
 class SQLServerMonitor(DatabaseMonitor):
@@ -195,8 +203,8 @@ class SQLServerMonitor(DatabaseMonitor):
             
         except Exception as e:
             metrics['status'] = 'ERROR'
-            metrics['error'] = str(e)
-            logging.error(f"SQL Server {self.name}: {e}")
+            metrics['error'] = self._error_message(e)
+            logging.error("SQL Server %s: %s", self.name, metrics['error'])
         finally:
             if cursor is not None:
                 cursor.close()
@@ -229,8 +237,9 @@ class SQLServerMonitor(DatabaseMonitor):
             if not databases:
                 raise ValueError("No user databases found")
         except Exception as e:
-            logging.error("SQL Server discovery %s: %s", self.name, e)
-            return [{**error, 'error': str(e)}]
+            message = self._error_message(e)
+            logging.error("SQL Server discovery %s: %s", self.name, message)
+            return [{**error, 'error': message}]
         finally:
             if cursor is not None:
                 cursor.close()
@@ -255,7 +264,8 @@ class SnowflakeMonitor(DatabaseMonitor):
     
     def collect_metrics(self):
         if not snowflake:
-            return {'status': 'ERROR', 'error': 'snowflake-connector-python not installed'}
+            return {'name': self.name, 'type': 'snowflake',
+                    'status': 'ERROR', 'error': 'snowflake-connector-python not installed'}
             
         metrics = {
             'name': self.name,
@@ -267,6 +277,8 @@ class SnowflakeMonitor(DatabaseMonitor):
             'spill': {}
         }
         
+        conn = None
+        cursor = None
         try:
             # Get password from environment variable
             password = self._get_password()
@@ -362,26 +374,19 @@ class SnowflakeMonitor(DatabaseMonitor):
             else:
                 metrics['spill'] = {'queries_with_spill': 0, 'local_gb': 0, 'remote_gb': 0}
             
-            cursor.close()
-            conn.close()
             metrics['status'] = 'SUCCESS'
             
         except Exception as e:
             metrics['status'] = 'ERROR'
-            metrics['error'] = str(e)
-            logging.error(f"Snowflake {self.name}: {e}")
+            metrics['error'] = self._error_message(e)
+            logging.error("Snowflake %s: %s", self.name, metrics['error'])
+        finally:
+            if cursor is not None:
+                cursor.close()
+            if conn is not None:
+                conn.close()
         
         return metrics
-    
-    def _get_password(self):
-        password = self.config.get('password', '')
-        if password.startswith('${') and password.endswith('}'):
-            env_var = password[2:-1]
-            value = os.environ.get(env_var)
-            if not value:
-                raise ValueError(f"Required environment variable {env_var} is not set")
-            return value
-        return password
 
 
 class PostgreSQLMonitor(DatabaseMonitor):
@@ -389,7 +394,8 @@ class PostgreSQLMonitor(DatabaseMonitor):
     
     def collect_metrics(self):
         if not psycopg2:
-            return {'status': 'ERROR', 'error': 'psycopg2 not installed'}
+            return {'name': self.name, 'type': 'postgresql',
+                    'status': 'ERROR', 'error': 'psycopg2 not installed'}
             
         metrics = {
             'name': self.name,
@@ -401,6 +407,8 @@ class PostgreSQLMonitor(DatabaseMonitor):
             'replication': {}
         }
         
+        conn = None
+        cursor = None
         try:
             password = self._get_password()
             
@@ -481,26 +489,19 @@ class PostgreSQLMonitor(DatabaseMonitor):
                 if row and row['lag_sec'] is not None:
                     metrics['replication']['lag_seconds'] = row['lag_sec']
             
-            cursor.close()
-            conn.close()
             metrics['status'] = 'SUCCESS'
             
         except Exception as e:
             metrics['status'] = 'ERROR'
-            metrics['error'] = str(e)
-            logging.error(f"PostgreSQL {self.name}: {e}")
+            metrics['error'] = self._error_message(e)
+            logging.error("PostgreSQL %s: %s", self.name, metrics['error'])
+        finally:
+            if cursor is not None:
+                cursor.close()
+            if conn is not None:
+                conn.close()
         
         return metrics
-    
-    def _get_password(self):
-        password = self.config.get('password', '')
-        if password.startswith('${') and password.endswith('}'):
-            env_var = password[2:-1]
-            value = os.environ.get(env_var)
-            if not value:
-                raise ValueError(f"Required environment variable {env_var} is not set")
-            return value
-        return password
 
 
 class NSLookupMonitor(DatabaseMonitor):
@@ -740,13 +741,14 @@ def collect_environment_metrics(env_name, env_config, thresholds):
                 else:
                     results['databases'].append(metrics)
             except Exception as e:
-                logging.error(f"Error collecting metrics: {e}")
                 db_config = futures[future]
+                message = DatabaseMonitor(db_config, {})._error_message(e)
+                logging.error("Error collecting metrics: %s", message)
                 results['databases'].append({
                     'name': db_config.get('name', 'Unknown'),
                     'type': db_config['type'],
                     'status': 'ERROR',
-                    'error': str(e),
+                    'error': message,
                 })
     
     return results
@@ -774,7 +776,7 @@ def render_detail_value(value):
     return escape(str(value))
 
 
-def generate_html_dashboard(all_metrics, config):
+def generate_html_dashboard(all_metrics, config, *, setup_html='', setup_script=''):
     """Generate multi-environment HTML dashboard"""
     timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
     
@@ -851,6 +853,7 @@ def generate_html_dashboard(all_metrics, config):
             </div>
         </div>
         <p class="no-results" id="no-results" role="status" hidden>No monitors found for this category. Configure and run a monitor to see results.</p>
+        {setup_html}
 """
     
     # Add each environment
@@ -1037,9 +1040,13 @@ def generate_html_dashboard(all_metrics, config):
 """
     
     html += ''.join(dialogs)
+    refresh_text = ('Refresh metrics to collect new data.' if setup_script else
+                    f"Report reloads every {config.get('dashboard', {}).get('refresh_interval', 300) // 60} minutes. Run the monitor again to collect new data.")
+    refresh_script = ('' if setup_script else
+                      f"setTimeout(() => location.reload(), {config.get('dashboard', {}).get('refresh_interval', 300)} * 1000);")
     html += f"""
         <div class="refresh-info">
-            Report reloads every {config.get('dashboard', {}).get('refresh_interval', 300) // 60} minutes. Run the monitor again to collect new data.
+            {refresh_text}
         </div>
     </div>
     
@@ -1057,13 +1064,15 @@ def generate_html_dashboard(all_metrics, config):
                 section.hidden = !section.querySelector('.db-card:not([hidden])');
             }});
             document.getElementById('no-results').hidden = visible !== 0;
+            if (typeof updateSetup === 'function') updateSetup(category.value, visible);
         }}
+        {setup_script}
         category.addEventListener('change', filterCards);
         filterCards();
         cards.forEach(card => card.addEventListener('click', () => {{
             document.getElementById(card.dataset.dialog).showModal();
         }}));
-        setTimeout(() => location.reload(), {config.get('dashboard', {}).get('refresh_interval', 300)} * 1000);
+        {refresh_script}
     </script>
 </body>
 </html>

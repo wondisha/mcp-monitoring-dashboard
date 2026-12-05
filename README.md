@@ -105,6 +105,25 @@ Select a database card to view its collected details. An empty category means no
 results were collected for that type; configure a target and rerun the monitor to
 add it. Reopening or reloading the HTML alone does not collect new metrics.
 
+### Interactive local setup
+
+On the machine running the monitors, start the local app:
+
+```powershell
+python mcp_dashboard_app.py --config monitoring_wondi.yaml --env dev
+```
+
+Select a category and enter the requested connection information to add a monitor.
+Use **Add monitor** to add another target and **Refresh metrics** to collect again.
+Windows Authentication uses the Windows account running the app; SQL Authentication
+requires a username and password. SQL Server TLS verification is selected by default;
+the server must have a trusted certificate matching its hostname. Added monitors and entered credentials exist only
+in memory and must be entered again after stopping the app with Ctrl+C. Initial
+targets from the YAML file remain unchanged. The app binds only to `127.0.0.1`,
+but other processes and users on the same machine may be able to access it; run it
+only on a trusted machine. Browser password-manager and OS memory policies are
+outside the app's control.
+
 For scheduled execution, keep the working directory stable and ensure the service account can write the output file and log directory.
 
 ## Legacy single-dashboard script
