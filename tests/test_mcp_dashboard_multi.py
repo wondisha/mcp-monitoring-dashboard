@@ -72,6 +72,38 @@ class ConfigValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'MISSING_TEST_PASSWORD'):
             monitor._get_password()
 
+    def test_only_selected_environment_requires_credentials(self):
+        os.environ.pop('PROD_TEST_PASSWORD', None)
+        config = {
+            'environments': {
+                'dev': {
+                    'name': 'Development',
+                    'databases': [{
+                        'type': 'nslookup',
+                        'name': 'Local DNS',
+                        'hostname': 'localhost',
+                    }],
+                },
+                'prod': {
+                    'name': 'Production',
+                    'databases': [{
+                        'type': 'postgresql',
+                        'name': 'Production database',
+                        'host': 'prod-db.example.invalid',
+                        'database': 'app',
+                        'user': 'monitor',
+                        'password': '${PROD_TEST_PASSWORD}',
+                    }],
+                },
+            },
+            'dashboard': {},
+        }
+
+        dashboard.validate_config(config, env_names=['dev'])
+
+        with self.assertRaisesRegex(ValueError, 'PROD_TEST_PASSWORD'):
+            dashboard.validate_config(config, env_names=['prod'])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -563,14 +563,22 @@ def load_config(config_file):
     """Load YAML configuration"""
     with open(config_file, 'r', encoding='utf-8') as f:
         config = yaml.safe_load(f)
-    validate_config(config)
+    validate_config(config, env_names=[])
     return config
 
 
-def validate_config(config):
+def validate_config(config, env_names=None):
     """Validate configuration shape and reject unsafe placeholder credentials."""
     if not isinstance(config, dict) or not isinstance(config.get('environments'), dict):
         raise ValueError("Configuration must contain an 'environments' mapping")
+
+    environments = config['environments']
+    selected_envs = set(environments) if env_names is None else set(env_names)
+    unknown_envs = selected_envs - set(environments)
+    if unknown_envs:
+        raise ValueError(
+            f"Unknown environment(s): {', '.join(sorted(unknown_envs))}"
+        )
 
     required = {
         'sqlserver': ('server', 'database'),
@@ -613,7 +621,7 @@ def validate_config(config):
                     raise ValueError(
                         f"{db_config.get('name', db_type)} must reference an environment variable"
                     )
-                if password:
+                if password and env_name in selected_envs:
                     env_var = password[2:-1]
                     if not os.environ.get(env_var):
                         raise ValueError(
@@ -621,7 +629,9 @@ def validate_config(config):
                         )
 
             serialized = str(db_config)
-            if any(marker in serialized for marker in placeholder_markers):
+            if env_name in selected_envs and any(
+                marker in serialized for marker in placeholder_markers
+            ):
                 raise ValueError(
                     f"{db_config.get('name', db_type)} contains a placeholder "
                     "host, account, or credential; configure it before running"
@@ -927,15 +937,17 @@ def main():
         envs_to_monitor = [e for e, c in config['environments'].items() if c.get('enabled', True)]
     else:
         envs_to_monitor = [e.strip() for e in args.env.split(',')]
+
+    try:
+        validate_config(config, env_names=envs_to_monitor)
+    except ValueError as e:
+        logging.error(f"Invalid configuration: {e}")
+        sys.exit(1)
     
     # Collect metrics
     all_metrics = []
     has_collection_errors = False
     for env_name in envs_to_monitor:
-        if env_name not in config['environments']:
-            logging.warning(f"Environment '{env_name}' not found in config")
-            continue
-        
         env_config = config['environments'][env_name]
         if not env_config.get('enabled', True):
             logging.info(f"Environment '{env_name}' is disabled, skipping")
