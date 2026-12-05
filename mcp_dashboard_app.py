@@ -47,7 +47,7 @@ SETUP_HTML = """
         <h2 id="setup-title">Add monitor</h2>
         <p class="setup-help">Credentials and added monitors are kept in memory only until this app stops.</p>
         <form id="setup-form" class="setup-form" autocomplete="off">
-            <div data-types="sqlserver snowflake postgresql nslookup">
+            <div data-types="sqlserver snowflake postgresql nslookup docker kubernetes">
                 <label for="monitor-name">Monitor name</label>
                 <input id="monitor-name" name="name" required maxlength="200">
             </div>
@@ -95,6 +95,7 @@ SETUP_HTML = """
                 <label for="dns-hostname">Hostname</label>
                 <input id="dns-hostname" name="hostname" required maxlength="512">
             </div>
+            <p class="setup-help" data-types="docker kubernetes">Uses the current local CLI context and its credentials. Kubernetes requires permission to list pods in all namespaces.</p>
             <div data-types="sqlserver snowflake postgresql" data-sql-password="true">
                 <label for="db-user">Username</label>
                 <input id="db-user" name="user" required maxlength="512" autocomplete="off">
@@ -243,6 +244,8 @@ def build_target(data):
                       password_is_literal=True)
     elif db_type == 'nslookup':
         target['hostname'] = field('hostname')
+    elif db_type in ('docker', 'kubernetes'):
+        pass
     else:
         raise ValueError('Unsupported monitor type')
     return target
