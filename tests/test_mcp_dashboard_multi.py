@@ -187,6 +187,9 @@ class SQLDiscoveryTests(unittest.TestCase):
         with patch.object(dashboard, 'pyodbc', self.driver):
             result = dashboard.SQLServerMonitor(self.config, {}).collect_metrics()
         self.assertEqual(result['status'], 'SUCCESS')
+        self.assertEqual(result['live_validation']['connection'], 'Connected')
+        self.assertEqual(result['live_validation']['core_metrics'], 'Passed')
+        self.assertEqual(result['live_validation']['query_store'], 'DISABLED')
         self.assertEqual(result['storage']['used_percent'], 50.0)
         self.assertIn('SUM(size', self.cursor.execute.call_args_list[1].args[0])
         self.assertIn("s.program_name <> 'MCP Monitoring Dashboard'",
@@ -201,7 +204,17 @@ class SQLDiscoveryTests(unittest.TestCase):
             result = dashboard.SQLServerMonitor(self.config, {}).collect_metrics()
         self.assertEqual(result['status'], 'ERROR')
         self.assertIn('storage', result['error'])
+        self.assertEqual(result['live_validation']['connection'], 'Connected')
+        self.assertEqual(result['live_validation']['core_metrics'], 'Failed')
         self.conn.close.assert_called_once()
+
+    def test_connection_failure_is_distinguished_from_query_failure(self):
+        self.driver.connect.side_effect = RuntimeError('access denied')
+        with patch.object(dashboard, 'pyodbc', self.driver):
+            result = dashboard.SQLServerMonitor(self.config, {}).collect_metrics()
+        self.assertEqual(result['live_validation']['connection'], 'Not connected')
+        self.assertEqual(result['live_validation']['core_metrics'], 'Failed')
+        self.assertIn('access denied', result['live_validation']['error'])
 
     def test_collection_continues_after_one_database_connection_fails(self):
         self.cursor.fetchall.return_value = [('app1', 'ONLINE', 1), ('app2', 'ONLINE', 1)]
@@ -326,6 +339,9 @@ class PerformanceDiagnosticsTests(unittest.TestCase):
     def test_snowflake_collects_query_ids_and_queue_details(self):
         conn = MagicMock()
         cursor = conn.cursor.return_value
+        cursor.description = [(name,) for name in (
+            'name', 'size', 'type', 'min_cluster_count', 'max_cluster_count',
+            'scaling_policy', 'auto_suspend', 'auto_resume', 'owner')]
         cursor.fetchall.side_effect = [
             [('WH', 2, 1.2, 12.0, 5.0)],
             [('WH', 'MEDIUM', 'STANDARD', 1, 3, 'STANDARD', 60, True, 'OWNER')],
@@ -337,13 +353,17 @@ class PerformanceDiagnosticsTests(unittest.TestCase):
               1000, 1, 10, 0, 100)],
             [('2026-12-05 13:00', 2, 1.2, 0.1, 0, 0)],
         ]
-        cursor.fetchone.side_effect = [(0,), (0, None, None)]
+        cursor.fetchone.side_effect = [('DB',), (0,), (0, None, None)]
         driver = SimpleNamespace(connector=SimpleNamespace(connect=MagicMock(return_value=conn)))
         with patch.object(dashboard, 'snowflake', driver):
             result = dashboard.SnowflakeMonitor(
                 {'name': 'SF', 'user': 'monitor', 'password': 'test',
                  'account': 'account'}, {}).collect_metrics()
         self.assertEqual(result['status'], 'SUCCESS')
+        self.assertEqual(result['live_validation']['warehouse_metadata'], 'SUCCESS')
+        self.assertEqual(result['live_validation']['clustering'], 'SUCCESS')
+        self.assertTrue(any(call.args[0] == 'SHOW WAREHOUSES'
+                            for call in cursor.execute.call_args_list))
         self.assertEqual(result['warehouses'][0]['size'], 'MEDIUM')
         self.assertEqual(result['warehouses'][0]['max_cluster_count'], 3)
         self.assertEqual(result['expensive_queries'][0]['query_id'], 'id-1')
@@ -352,6 +372,45 @@ class PerformanceDiagnosticsTests(unittest.TestCase):
         self.assertEqual(result['activity_trend'][0]['queries'], 2)
         self.assertEqual(result['credit_trend'][0]['credits'], 0.3)
         conn.close.assert_called_once()
+
+    def test_snowflake_optional_metadata_failure_is_visible(self):
+        conn = MagicMock()
+        cursor = conn.cursor.return_value
+        cursor.description = [('name',)]
+        cursor.fetchall.side_effect = [
+            [('WH', 2, 1, 2, 0)], [('WH', 0.3)], [],
+            [], [], [], [],
+        ]
+        cursor.fetchone.side_effect = [('DB',), (0,), (0, None, None)]
+        driver = SimpleNamespace(connector=SimpleNamespace(connect=MagicMock(return_value=conn)))
+        with patch.object(dashboard, 'snowflake', driver):
+            result = dashboard.SnowflakeMonitor(
+                {'name': 'SF', 'type': 'snowflake', 'user': 'reader', 'password': 'test',
+                 'account': 'account'}, {}).collect_metrics()
+        self.assertEqual(result['status'], 'SUCCESS')
+        self.assertEqual(result['live_validation']['warehouse_metadata'], 'NOT_AVAILABLE')
+        self.assertIn('did not return columns', result['live_validation']['warehouse_metadata_detail'])
+        html = dashboard.generate_html_dashboard([{'name': 'Dev', 'databases': [result]}], {})
+        self.assertIn('Live validation', html)
+        self.assertIn('Partial', html)
+        self.assertIn('did not return columns', html)
+
+    def test_snowflake_missing_current_database_is_partial(self):
+        conn = MagicMock()
+        cursor = conn.cursor.return_value
+        cursor.description = [(name,) for name in (
+            'name', 'size', 'type', 'min_cluster_count', 'max_cluster_count',
+            'scaling_policy', 'auto_suspend', 'auto_resume', 'owner')]
+        cursor.fetchall.side_effect = [[], [], [], [], [], [], []]
+        cursor.fetchone.side_effect = [(None,), (0,), (0, None, None)]
+        driver = SimpleNamespace(connector=SimpleNamespace(connect=MagicMock(return_value=conn)))
+        with patch.object(dashboard, 'snowflake', driver):
+            result = dashboard.SnowflakeMonitor(
+                {'name': 'SF', 'type': 'snowflake', 'user': 'reader', 'password': 'test',
+                 'account': 'account'}, {}).collect_metrics()
+        self.assertEqual(result['status'], 'SUCCESS')
+        self.assertEqual(result['live_validation']['clustering'], 'NOT_AVAILABLE')
+        self.assertIn('No current database', result['live_validation']['clustering_detail'])
 
     def test_query_store_collects_detailed_queries_and_hourly_trend(self):
         cursor = MagicMock()
@@ -406,6 +465,25 @@ class PerformanceDiagnosticsTests(unittest.TestCase):
         self.assertIn('SQL Server Query Store average CPU per hour (24h)', html)
         self.assertIn('Snowflake remote spill per hour (24h)', html)
         self.assertIn('13:00', html)
+
+    def test_snapshot_graphs_show_measured_values_and_escape_names(self):
+        html = dashboard.generate_html_dashboard([{'name': 'Dev', 'databases': [
+            {'name': 'SF', 'type': 'snowflake', 'status': 'SUCCESS',
+             'credits': {'<WH>': 2.5}, 'expensive_queries': [
+                 {'query_id': '<query>', 'execution_ms': 7000}]},
+            {'name': 'SQL', 'type': 'sqlserver', 'status': 'SUCCESS',
+             'storage': {'used_mb': 20, 'free_mb': 80}},
+            {'name': 'PG', 'type': 'postgresql', 'status': 'SUCCESS',
+             'connections': {'current': 20, 'max': 100}}
+        ]}], {})
+        self.assertIn('Warehouse credits (24h, top 5)', html)
+        self.assertIn('Longest query execution (24h, top 5)', html)
+        self.assertIn('&lt;WH&gt;', html)
+        self.assertIn('&lt;query&gt;', html)
+        self.assertIn('Data file storage (snapshot)', html)
+        self.assertIn('Connection capacity (snapshot)', html)
+        self.assertIn('80.00 connections', html)
+        self.assertNotIn('<query>', html)
 
 
 if __name__ == '__main__':

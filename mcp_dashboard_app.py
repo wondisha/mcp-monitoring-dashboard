@@ -38,7 +38,7 @@ SETUP_HTML = """
 <div class="setup-panel">
     <div class="setup-actions">
         <button id="setup-toggle" type="button" hidden>Add monitor</button>
-        <button id="refresh-metrics" type="button">Refresh metrics</button>
+        <button id="refresh-metrics" type="button">Refresh metrics &amp; validate</button>
     </div>
     <div id="setup-pane" hidden>
         <h2 id="setup-title">Add monitor</h2>
@@ -179,7 +179,7 @@ setupForm.addEventListener('submit', async event => {
     }
 });
 refreshButton.addEventListener('click', async () => {
-    setupMessage.textContent = 'Refreshing metrics…';
+    setupMessage.textContent = 'Connecting, validating and refreshing metrics…';
     refreshButton.disabled = true;
     try {
         await submitRequest('/api/refresh', {});

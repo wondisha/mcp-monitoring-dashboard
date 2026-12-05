@@ -101,9 +101,31 @@ class DashboardAppTests(unittest.TestCase):
         status, page = self.request('GET', '/')
         self.assertEqual(status, 200)
         self.assertIn('Add monitor', page)
+        self.assertIn('Refresh metrics &amp; validate', page)
         self.assertIn('Snowflake account identifier', page)
         self.assertIn('PostgreSQL host', page)
         self.assertIn('Credentials and added monitors are kept in memory only', page)
+
+    def test_refresh_recollects_and_shows_validation_and_graphs(self):
+        self.server.env_config['databases'] = [{'name': 'SQL', 'type': 'sqlserver'}]
+        result = {'name': 'Development', 'databases': [{
+            'name': 'SQL', 'type': 'sqlserver', 'status': 'SUCCESS',
+            'storage': {'used_mb': 30, 'free_mb': 70},
+            'live_validation': {'checked_at_utc': '2026-12-05T20:00:00+00:00',
+                                'connection': 'Connected', 'core_metrics': 'Passed',
+                                'query_store': 'DISABLED',
+                                'query_store_detail': 'Enable Query Store'}
+        }]}
+        with patch.object(self.server, 'collect', return_value=result) as collect:
+            status, _ = self.post('/api/refresh', {})
+            self.assertEqual(status, 200)
+            collect.assert_called_once_with(self.server.env_config['databases'])
+            status, page = self.request('GET', '/?category=sqlserver')
+        self.assertEqual(status, 200)
+        self.assertIn('Live validation', page)
+        self.assertIn('Partial', page)
+        self.assertIn('Enable Query Store', page)
+        self.assertIn('Data file storage (snapshot)', page)
 
 
 if __name__ == '__main__':
