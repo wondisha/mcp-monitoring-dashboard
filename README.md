@@ -36,6 +36,36 @@ python mcp_dashboard_multi.py --help
 
 Edit `monitoring_environments.yaml` for target hosts, databases, environment names, output location, and thresholds.
 
+### Discover SQL Server user databases
+
+`monitoring_wondi.yaml` monitors the local `WONDI` instance with Windows Authentication,
+using `AdminDB` as the initial connection database. Run this SQL-only configuration
+on the Windows machine as the monitoring account:
+
+```powershell
+python mcp_dashboard_multi.py --config monitoring_wondi.yaml --env dev --no-browser
+```
+
+For another local or remote instance, add a SQL Server target with
+`discover_databases: true`, its server name, and a database the account can connect
+to initially. Use `auth: windows` for an appropriately configured Windows identity,
+or `auth: sql` with `username` and a password environment-variable reference.
+Existing targets without the flag continue monitoring only their configured database.
+
+Discovery runs on every collection and covers user databases visible to the account;
+system databases are excluded. Grant `VIEW ANY DATABASE` for discovery, access to
+each user database, and the SQL Server permissions required for the queried DMVs
+(for example `VIEW SERVER STATE`, or `VIEW SERVER PERFORMANCE STATE` on SQL Server
+2022 and later). Validate the exact least-privilege grants for your server version.
+Offline or inaccessible discovered databases and collection errors appear as errors
+and cause a non-zero exit. Sessions and performance counters are instance-wide and
+therefore repeat on each database card; storage and query metrics are database-specific.
+Storage sums the database's data files. Run the command on a schedule to refresh the generated report.
+Remote use additionally requires network access, a supported ODBC driver, and
+appropriate authentication. Set `encrypt: true` for TLS with certificate verification;
+the server name must match a certificate trusted by the monitoring machine. Windows
+Authentication to a remote server also requires a suitable Windows/domain identity.
+
 Password values should use environment-variable references:
 
 ```yaml

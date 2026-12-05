@@ -1,0 +1,15 @@
+environments:
+  dev:
+    name: "Development"
+    enabled: true
+    databases:
+      - type: "sqlserver"
+        name: "WONDI"
+        server: "WONDI"
+        database: "AdminDB"
+        auth: "windows"
+        discover_databases: true
+
+dashboard:
+  output_file: "monitoring_dashboard.html"
+  open_browser: true

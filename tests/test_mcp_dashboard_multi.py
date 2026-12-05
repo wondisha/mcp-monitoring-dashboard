@@ -1,5 +1,9 @@
 import os
+import tempfile
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import mcp_dashboard_multi as dashboard
 
@@ -103,6 +107,131 @@ class ConfigValidationTests(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, 'PROD_TEST_PASSWORD'):
             dashboard.validate_config(config, env_names=['prod'])
+
+    def test_discovery_flag_must_be_boolean(self):
+        config = {'environments': {'dev': {'name': 'Dev', 'databases': [
+            {'type': 'sqlserver', 'server': 'WONDI', 'database': 'AdminDB',
+             'discover_databases': 'true'}
+        ]}}}
+        with self.assertRaisesRegex(ValueError, 'discover_databases'):
+            dashboard.validate_config(config)
+
+
+class SQLDiscoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.config = {
+            'type': 'sqlserver', 'name': 'WONDI', 'server': 'WONDI',
+            'database': 'AdminDB', 'auth': 'windows', 'discover_databases': True,
+        }
+        self.conn = MagicMock()
+        self.cursor = self.conn.cursor.return_value
+        self.cursor.fetchone.return_value = (1,)
+        self.driver = SimpleNamespace(connect=MagicMock(return_value=self.conn))
+
+    def test_discovers_databases_and_reports_offline_or_inaccessible(self):
+        self.cursor.fetchall.return_value = [
+            ('AdminDB', 'ONLINE', 1),
+            ('app]db', 'ONLINE', 1),
+            ('Offline', 'OFFLINE', 0),
+            ('Private', 'ONLINE', 0),
+        ]
+
+        def collect(monitor):
+            return {'name': monitor.name, 'type': 'sqlserver', 'status': 'SUCCESS',
+                    'database': monitor.config['database']}
+
+        with patch.object(dashboard, 'pyodbc', self.driver), \
+             patch.object(dashboard.SQLServerMonitor, 'collect_metrics', autospec=True, side_effect=collect):
+            results = dashboard.collect_environment_metrics(
+                'dev', {'name': 'Development', 'databases': [self.config]}, {}
+            )['databases']
+
+        self.assertEqual([r['name'] for r in results],
+                         ['WONDI / AdminDB', 'WONDI / app]db', 'WONDI / Offline', 'WONDI / Private'])
+        self.assertEqual([r['status'] for r in results], ['SUCCESS', 'SUCCESS', 'ERROR', 'ERROR'])
+        self.assertEqual(results[1]['database'], 'app]db')
+        self.assertIn('database_id > 4', self.cursor.execute.call_args_list[1].args[0])
+        self.cursor.close.assert_called_once()
+        self.conn.close.assert_called_once()
+
+    def test_discovery_failure_and_permission_failure_are_errors(self):
+        with patch.object(dashboard, 'pyodbc', self.driver):
+            self.cursor.fetchone.return_value = (0,)
+            result = dashboard.SQLServerMonitor(self.config, {}).collect_discovered_databases()
+            self.assertEqual(result[0]['status'], 'ERROR')
+            self.assertIn('VIEW ANY DATABASE', result[0]['error'])
+            self.conn.close.assert_called_once()
+            self.driver.connect.side_effect = RuntimeError('connection failed')
+            result = dashboard.SQLServerMonitor(self.config, {}).collect_discovered_databases()
+            self.assertEqual(result[0]['status'], 'ERROR')
+            self.assertIn('connection failed', result[0]['error'])
+
+    def test_connection_quotes_odbc_values(self):
+        self.config.update({'database': 'a};PWD=evil', 'auth': 'sql',
+                            'username': 'user', 'password': '${SQL_TEST_PASSWORD}',
+                            'encrypt': True})
+        with patch.object(dashboard, 'pyodbc', self.driver), \
+             patch.dict(os.environ, {'SQL_TEST_PASSWORD': 'a};secret'}):
+            dashboard.SQLServerMonitor(self.config, {})._connect()
+        connection_string = self.driver.connect.call_args.args[0]
+        self.assertIn('DATABASE={a}};PWD=evil};', connection_string)
+        self.assertIn('PWD={a}};secret};', connection_string)
+        self.assertIn('Encrypt=yes;TrustServerCertificate=no;', connection_string)
+
+    def test_collection_uses_database_totals_and_closes_connection(self):
+        self.cursor.fetchone.side_effect = [(4, 1, 3, 0), (200.0, 100.0, 0)]
+        self.cursor.fetchall.side_effect = [[], []]
+        with patch.object(dashboard, 'pyodbc', self.driver):
+            result = dashboard.SQLServerMonitor(self.config, {}).collect_metrics()
+        self.assertEqual(result['status'], 'SUCCESS')
+        self.assertEqual(result['storage']['used_percent'], 50.0)
+        self.assertIn('SUM(size', self.cursor.execute.call_args_list[1].args[0])
+        self.conn.close.assert_called_once()
+
+    def test_missing_storage_information_is_an_error(self):
+        self.cursor.fetchone.side_effect = [(4, 1, 3, 0), (200.0, 100.0, 1)]
+        with patch.object(dashboard, 'pyodbc', self.driver):
+            result = dashboard.SQLServerMonitor(self.config, {}).collect_metrics()
+        self.assertEqual(result['status'], 'ERROR')
+        self.assertIn('storage', result['error'])
+        self.conn.close.assert_called_once()
+
+    def test_collection_continues_after_one_database_connection_fails(self):
+        self.cursor.fetchall.return_value = [('app1', 'ONLINE', 1), ('app2', 'ONLINE', 1)]
+        second_conn = MagicMock()
+        second_cursor = second_conn.cursor.return_value
+        second_cursor.fetchone.side_effect = [(4, 1, 3, 0), (200.0, 100.0, 0)]
+        second_cursor.fetchall.side_effect = [[], []]
+        self.driver.connect.side_effect = [self.conn, RuntimeError('access denied'), second_conn]
+        with patch.object(dashboard, 'pyodbc', self.driver):
+            results = dashboard.SQLServerMonitor(self.config, {}).collect_discovered_databases()
+        self.assertEqual([result['status'] for result in results], ['ERROR', 'SUCCESS'])
+        self.assertEqual(results[1]['name'], 'WONDI / app2')
+        self.assertIn('DATABASE={app2}', self.driver.connect.call_args.args[0])
+        second_conn.close.assert_called_once()
+
+    def test_discovery_errors_produce_nonzero_exit_and_report(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config = {'environments': {'dev': {'name': 'Development', 'databases': [self.config]}},
+                      'dashboard': {'output_file': str(Path(temp_dir) / 'dashboard.html')}}
+            self.cursor.fetchall.return_value = [('app', 'OFFLINE', 0)]
+            with patch.object(dashboard, 'pyodbc', self.driver), \
+                 patch.object(dashboard, 'load_config', return_value=config), \
+                 patch.object(dashboard.sys, 'argv', ['monitor', '--env', 'dev', '--no-browser']), \
+                 patch.object(dashboard.logging, 'FileHandler'), \
+                 self.assertRaises(SystemExit) as result:
+                dashboard.main()
+            self.assertEqual(result.exception.code, 1)
+            self.assertIn('OFFLINE', (Path(temp_dir) / 'dashboard.html').read_text(encoding='utf-8'))
+
+    def test_database_name_is_escaped_in_dashboard(self):
+        html = dashboard.generate_html_dashboard([{
+            'name': 'Development',
+            'databases': [{'name': 'WONDI / <script>', 'type': 'sqlserver',
+                           'status': 'ERROR', 'error': '<unsafe>'}],
+        }], {})
+        self.assertIn('WONDI / &lt;script&gt;', html)
+        self.assertIn('&lt;unsafe&gt;', html)
 
 
 if __name__ == '__main__':

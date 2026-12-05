@@ -12,6 +12,7 @@ environments:
         server: "WONDI"
         database: "AdminDB"
         auth: "windows"
+        discover_databases: true
         # username: "dev_user"  # Required for SQL auth
         # password: "${SQL_DEV_PASSWORD}"  # Environment variable
         

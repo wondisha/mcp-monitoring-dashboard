@@ -12,6 +12,7 @@ import json
 import argparse
 import logging
 import webbrowser
+from html import escape
 from dotenv import load_dotenv
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -64,10 +65,33 @@ class DatabaseMonitor:
 
 class SQLServerMonitor(DatabaseMonitor):
     """SQL Server monitoring"""
+
+    def _connect(self):
+        def quote(value):
+            return '{' + str(value).replace('}', '}}') + '}'
+
+        conn_str = (
+            'DRIVER={ODBC Driver 17 for SQL Server};'
+            f"SERVER={quote(self.config['server'])};"
+            f"DATABASE={quote(self.config['database'])};"
+        )
+        if self.config.get('auth', 'windows') == 'windows':
+            conn_str += 'Trusted_Connection=yes;'
+        else:
+            conn_str += (
+                f"UID={quote(self.config['username'])};"
+                f"PWD={quote(self._get_password())};"
+            )
+        if self.config.get('application_intent'):
+            conn_str += f"ApplicationIntent={quote(self.config['application_intent'])};"
+        if self.config.get('encrypt', False):
+            conn_str += 'Encrypt=yes;TrustServerCertificate=no;'
+        return pyodbc.connect(conn_str, timeout=self.config.get('connection_timeout', 10))
     
     def collect_metrics(self):
         if not pyodbc:
-            return {'status': 'ERROR', 'error': 'pyodbc not installed'}
+            return {'name': self.name, 'type': 'sqlserver',
+                    'status': 'ERROR', 'error': 'pyodbc not installed'}
             
         metrics = {
             'name': self.name,
@@ -79,24 +103,10 @@ class SQLServerMonitor(DatabaseMonitor):
             'top_queries': []
         }
         
+        conn = None
+        cursor = None
         try:
-            # Build connection string
-            server = self.config['server']
-            database = self.config['database']
-            auth = self.config.get('auth', 'windows')
-            
-            if auth == 'windows':
-                conn_str = f'DRIVER={{ODBC Driver 17 for SQL Server}};SERVER={server};DATABASE={database};Trusted_Connection=yes;'
-            else:
-                username = self.config['username']
-                password = self._get_password()
-                conn_str = f'DRIVER={{ODBC Driver 17 for SQL Server}};SERVER={server};DATABASE={database};UID={username};PWD={password};'
-            
-            # Add optional parameters
-            if self.config.get('application_intent'):
-                conn_str += f"ApplicationIntent={self.config['application_intent']};"
-                
-            conn = pyodbc.connect(conn_str, timeout=self.config.get('connection_timeout', 10))
+            conn = self._connect()
             cursor = conn.cursor()
             
             # Sessions
@@ -121,21 +131,22 @@ class SQLServerMonitor(DatabaseMonitor):
             # Storage
             cursor.execute("""
                 SELECT 
-                    name,
-                    (size * 8.0 / 1024) as size_mb,
-                    (FILEPROPERTY(name, 'SpaceUsed') * 8.0 / 1024) as used_mb
+                    SUM(size * 8.0 / 1024) as size_mb,
+                    SUM(FILEPROPERTY(name, 'SpaceUsed') * 8.0 / 1024) as used_mb,
+                    SUM(CASE WHEN FILEPROPERTY(name, 'SpaceUsed') IS NULL THEN 1 ELSE 0 END) as unknown_files
                 FROM sys.database_files
                 WHERE type_desc = 'ROWS'
             """)
             row = cursor.fetchone()
-            if row:
+            if row and row[0] is not None and row[1] is not None and row[2] == 0:
                 metrics['storage'] = {
-                    'name': row[0],
-                    'total_mb': round(row[1], 2),
-                    'used_mb': round(row[2], 2),
-                    'free_mb': round(row[1] - row[2], 2),
-                    'used_percent': round((row[2] / row[1]) * 100, 1) if row[1] > 0 else 0
+                    'total_mb': round(row[0], 2),
+                    'used_mb': round(row[1], 2),
+                    'free_mb': round(row[0] - row[1], 2),
+                    'used_percent': round((row[1] / row[0]) * 100, 1) if row[0] > 0 else 0
                 }
+            else:
+                raise ValueError("Could not retrieve data file storage usage")
             
             # Performance counters
             cursor.execute("""
@@ -178,27 +189,63 @@ class SQLServerMonitor(DatabaseMonitor):
                         'logical_reads': row[4]
                     })
             
-            cursor.close()
-            conn.close()
             metrics['status'] = 'SUCCESS'
             
         except Exception as e:
             metrics['status'] = 'ERROR'
             metrics['error'] = str(e)
             logging.error(f"SQL Server {self.name}: {e}")
+        finally:
+            if cursor is not None:
+                cursor.close()
+            if conn is not None:
+                conn.close()
         
         return metrics
     
-    def _get_password(self):
-        """Get password from environment variable"""
-        password = self.config.get('password', '')
-        if password.startswith('${') and password.endswith('}'):
-            env_var = password[2:-1]
-            value = os.environ.get(env_var)
-            if not value:
-                raise ValueError(f"Required environment variable {env_var} is not set")
-            return value
-        return password
+    def collect_discovered_databases(self):
+        """Discover user databases and collect each one independently."""
+        error = {'name': self.name, 'type': 'sqlserver', 'status': 'ERROR'}
+        if not pyodbc:
+            logging.error("SQL Server discovery %s: pyodbc not installed or ODBC runtime unavailable", self.name)
+            return [{**error, 'error': 'pyodbc not installed'}]
+        conn = None
+        cursor = None
+        try:
+            conn = self._connect()
+            cursor = conn.cursor()
+            cursor.execute("SELECT HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW ANY DATABASE')")
+            if cursor.fetchone()[0] != 1:
+                raise ValueError("VIEW ANY DATABASE permission is required for complete discovery")
+            cursor.execute("""
+                SELECT name, state_desc, HAS_DBACCESS(name)
+                FROM sys.databases
+                WHERE database_id > 4
+                ORDER BY name
+            """)
+            databases = cursor.fetchall()
+            if not databases:
+                raise ValueError("No user databases found")
+        except Exception as e:
+            logging.error("SQL Server discovery %s: %s", self.name, e)
+            return [{**error, 'error': str(e)}]
+        finally:
+            if cursor is not None:
+                cursor.close()
+            if conn is not None:
+                conn.close()
+
+        results = []
+        for name, state, accessible in databases:
+            db_name = f'{self.name} / {name}'
+            if state != 'ONLINE' or accessible != 1:
+                message = f"Database {name} is {state}" if state != 'ONLINE' else f"No access to database {name}"
+                logging.error("SQL Server %s: %s", self.name, message)
+                results.append({**error, 'name': db_name, 'error': message})
+                continue
+            db_config = {**self.config, 'name': db_name, 'database': name}
+            results.append(SQLServerMonitor(db_config, self.thresholds).collect_metrics())
+        return results
 
 
 class SnowflakeMonitor(DatabaseMonitor):
@@ -607,6 +654,10 @@ def validate_config(config, env_names=None):
             db_type = db_config.get('type')
             if db_type not in required:
                 raise ValueError(f"Unsupported database type '{db_type}'")
+            if db_type == 'sqlserver' and not isinstance(db_config.get('discover_databases', False), bool):
+                raise ValueError("SQL Server discover_databases must be true or false")
+            if db_type == 'sqlserver' and not isinstance(db_config.get('encrypt', False), bool):
+                raise ValueError("SQL Server encrypt must be true or false")
             missing = [key for key in required[db_type] if not db_config.get(key)]
             if missing:
                 raise ValueError(
@@ -653,32 +704,48 @@ def collect_environment_metrics(env_name, env_config, thresholds):
     
     # Use ThreadPoolExecutor for parallel collection
     with ThreadPoolExecutor(max_workers=10) as executor:
-        futures = []
+        futures = {}
         
         for db_config in env_config.get('databases', []):
             db_type = db_config['type']
             
             if db_type == 'sqlserver':
                 monitor = SQLServerMonitor(db_config, thresholds.get('sqlserver', {}))
+                collect = (monitor.collect_discovered_databases
+                           if db_config.get('discover_databases', False)
+                           else monitor.collect_metrics)
             elif db_type == 'snowflake':
                 monitor = SnowflakeMonitor(db_config, thresholds.get('snowflake', {}))
+                collect = monitor.collect_metrics
             elif db_type == 'postgresql':
                 monitor = PostgreSQLMonitor(db_config, thresholds.get('postgresql', {}))
+                collect = monitor.collect_metrics
             elif db_type == 'nslookup':
                 monitor = NSLookupMonitor(db_config, thresholds.get('nslookup', {}))
+                collect = monitor.collect_metrics
             else:
                 logging.warning(f"Unknown database type: {db_type}")
                 continue
             
-            futures.append(executor.submit(monitor.collect_metrics))
+            futures[executor.submit(collect)] = db_config
         
         # Collect results
         for future in as_completed(futures):
             try:
                 metrics = future.result()
-                results['databases'].append(metrics)
+                if isinstance(metrics, list):
+                    results['databases'].extend(metrics)
+                else:
+                    results['databases'].append(metrics)
             except Exception as e:
                 logging.error(f"Error collecting metrics: {e}")
+                db_config = futures[future]
+                results['databases'].append({
+                    'name': db_config.get('name', 'Unknown'),
+                    'type': db_config['type'],
+                    'status': 'ERROR',
+                    'error': str(e),
+                })
     
     return results
 
@@ -732,7 +799,7 @@ def generate_html_dashboard(all_metrics, config):
     
     # Add each environment
     for env_metrics in all_metrics:
-        env_name = env_metrics['name']
+        env_name = escape(str(env_metrics['name']))
         databases = env_metrics['databases']
         
         html += f"""
@@ -742,7 +809,7 @@ def generate_html_dashboard(all_metrics, config):
 """
         
         for db in databases:
-            db_name = db.get('name', 'Unknown')
+            db_name = escape(str(db.get('name', 'Unknown')))
             db_type = db.get('type', 'unknown')
             status = db.get('status', 'UNKNOWN')
             
@@ -759,7 +826,7 @@ def generate_html_dashboard(all_metrics, config):
                 html += f"""
                     <div class="metric">
                         <span class="metric-label">Error</span>
-                        <span class="metric-value status-error">{db.get('error', 'Unknown error')[:50]}</span>
+                        <span class="metric-value status-error">{escape(str(db.get('error', 'Unknown error')))}</span>
                     </div>
 """
             else:
@@ -767,11 +834,11 @@ def generate_html_dashboard(all_metrics, config):
                 if db_type == 'sqlserver' and 'sessions' in db:
                     html += f"""
                     <div class="metric">
-                        <span class="metric-label">Sessions</span>
+                        <span class="metric-label">Sessions (instance)</span>
                         <span class="metric-value">{db['sessions'].get('total', 0)}</span>
                     </div>
                     <div class="metric">
-                        <span class="metric-label">Blocked</span>
+                        <span class="metric-label">Blocked (instance)</span>
                         <span class="metric-value {'status-error' if db['sessions'].get('blocked', 0) > 0 else 'status-success'}">{db['sessions'].get('blocked', 0)}</span>
                     </div>
 """
@@ -971,7 +1038,7 @@ def main():
     with open(output_path, 'w', encoding='utf-8') as f:
         f.write(html)
     
-    print(f"\n✓ Dashboard generated successfully!")
+    print(f"\nDashboard report generated.")
     print(f"📊 File: {output_path}")
     
     if not args.no_browser and config.get('dashboard', {}).get('open_browser', True):
@@ -981,6 +1048,7 @@ def main():
     logging.info("Dashboard generation complete")
 
     if has_collection_errors:
+        logging.error("Monitoring completed with collection errors; see the dashboard")
         sys.exit(1)
 
 
