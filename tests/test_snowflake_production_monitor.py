@@ -69,6 +69,64 @@ class ProductionMonitorTests(unittest.TestCase):
         self.assertFalse(any('UPDATE dbo.SnowflakeMonitorAlertState' in sql for sql in statements))
         connection.commit.assert_called_once()
 
+    def test_test_mode_stores_history_without_alerts_or_updating_alert_state(self):
+        connection = MagicMock()
+        cursor = connection.cursor.return_value
+        cursor.fetchone.return_value = (datetime(2026, 1, 1),)
+        with patch.object(production.SnowflakeMonitor, 'collect_metrics', return_value={'status': 'ERROR'}), \
+             patch.object(production, 'notify') as notify:
+            self.assertEqual(production.collect_target(connection, {'name': 'WH'}, None), 'ERROR')
+        statements = [call.args[0] for call in cursor.execute.call_args_list]
+        self.assertTrue(any('INSERT INTO dbo.SnowflakeMonitorHistory' in sql for sql in statements))
+        self.assertFalse(any('SnowflakeMonitorAlertState' in sql for sql in statements))
+        notify.assert_not_called()
+        connection.commit.assert_called_once()
+
+    def test_snowflake_only_mode_skips_sql_and_webhook(self):
+        settings = {'targets': [{'name': 'WH'}]}
+        metrics = {'status': 'SUCCESS', 'live_validation': {'core_metrics': 'Passed',
+                                                              'clustering': 'NOT_AVAILABLE',
+                                                              'clustering_detail': 'no database'}}
+        with patch('sys.argv', ['monitor', '--config', 'config.yaml', '--test-without-alerts', '--skip-history']), \
+             patch.object(production, 'load_settings', return_value=settings), \
+             patch.object(production.SnowflakeMonitor, 'collect_metrics', return_value=metrics), \
+             patch.object(production, 'connect_history') as connect, \
+             patch.object(production, 'webhook_url') as webhook, \
+             patch.object(production, 'notify') as notify, \
+             self.assertLogs(level='WARNING') as logs:
+            self.assertEqual(production.main(), 1)
+        connect.assert_not_called()
+        webhook.assert_not_called()
+        notify.assert_not_called()
+        self.assertIn('no database', '\n'.join(logs.output))
+
+    def test_default_run_still_requires_webhook(self):
+        with patch('sys.argv', ['monitor', '--config', 'config.yaml']), \
+             patch.object(production, 'webhook_url', side_effect=ValueError('webhook required')), \
+             patch.object(production, 'load_settings') as settings:
+            self.assertEqual(production.main(), 1)
+        settings.assert_not_called()
+
+    def test_skip_history_requires_explicit_no_alerts_mode(self):
+        with patch('sys.argv', ['monitor', '--config', 'config.yaml', '--skip-history']), \
+             patch.object(production, 'load_settings') as settings, \
+             self.assertRaises(SystemExit) as error:
+            production.main()
+        self.assertEqual(error.exception.code, 2)
+        settings.assert_not_called()
+
+    def test_test_mode_does_not_prune_history_or_notify_on_error(self):
+        connection = MagicMock()
+        settings = {'history': {}, 'targets': [{'name': 'A'}]}
+        with patch.object(production, 'connect_history', return_value=connection), \
+             patch.object(production, 'acquire_lock'), \
+             patch.object(production, 'collect_target', side_effect=RuntimeError('failed')), \
+             patch.object(production, 'notify') as notify, \
+             self.assertLogs(level='ERROR'):
+            self.assertEqual(production.run(settings, None), 1)
+        connection.cursor.assert_not_called()
+        notify.assert_not_called()
+
     def test_existing_failure_is_not_realerted_early_and_recovery_is_sent(self):
         connection = MagicMock()
         cursor = connection.cursor.return_value
