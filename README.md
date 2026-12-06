@@ -308,6 +308,23 @@ stores aggregate snapshots and validation statuses in SQL Server, and sends
 failure, partial-check and recovery notifications to a Teams workflow webhook.
 The existing dashboard does **not** yet read the stored history.
 
+For a **manual test only** when alerts are not yet available, use
+`--test-without-alerts`. This explicitly disables notifications for the run,
+but still writes SQL history and requires a trusted SQL Server certificate.
+It does not update notification state or delete expired history. To test Snowflake alone while SQL
+Server certificate setup is pending, add `--skip-history`; this does not
+connect to SQL Server or store history:
+
+```powershell
+python snowflake_production_monitor.py --config "$env:LOCALAPPDATA\DatabaseMonitoring\snowflake-production.yaml" --test-without-alerts --skip-history
+```
+
+The Snowflake password must be available through the environment-variable
+reference in the YAML. A partial or failed check returns a nonzero exit code.
+Neither test mode sends failure or recovery notifications, so do not schedule
+it for production. The default mode still requires a Teams webhook. Email
+delivery is not implemented.
+
 1. On a dedicated Windows server, install Python, the packages in
    `requirements_monitoring.txt`, and ODBC Driver 17 for SQL Server. Use a
    dedicated Windows service account for the scheduled task and restrict access

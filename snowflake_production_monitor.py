@@ -158,6 +158,9 @@ def collect_target(connection, target, url):
         cursor.execute("""INSERT INTO dbo.SnowflakeMonitorHistory
             (target_id, collected_at_utc, status, metrics_json) VALUES (?, ?, ?, ?)""",
                        target_id, now, status, snapshot(metrics))
+        if url is None:
+            connection.commit()
+            return status
         cursor.execute("""SELECT last_notified_status, last_notified_at_utc
             FROM dbo.SnowflakeMonitorAlertState WHERE target_id = ?""", target_id)
         previous = cursor.fetchone()
@@ -186,13 +189,14 @@ def run(settings, url):
     connection = connect_history(settings['history'])
     try:
         acquire_lock(connection)
-        cursor = connection.cursor()
-        try:
-            cursor.execute("""DELETE FROM dbo.SnowflakeMonitorHistory
-                WHERE collected_at_utc < DATEADD(day, -90, SYSUTCDATETIME())""")
-            connection.commit()
-        finally:
-            cursor.close()
+        if url is not None:
+            cursor = connection.cursor()
+            try:
+                cursor.execute("""DELETE FROM dbo.SnowflakeMonitorHistory
+                    WHERE collected_at_utc < DATEADD(day, -90, SYSUTCDATETIME())""")
+                connection.commit()
+            finally:
+                cursor.close()
         failed = False
         for target in settings['targets']:
             try:
@@ -202,36 +206,69 @@ def run(settings, url):
             except Exception:
                 connection.rollback()
                 logging.exception('Collection persistence or alert delivery failed for target %s', target['name'])
-                try:
-                    notify(url, f'Snowflake monitor {target["name"]}: history persistence or alert delivery failed. '
-                           'Check the scheduled task and logs.')
-                except RuntimeError as error:
-                    logging.error('%s', error)
+                if url is not None:
+                    try:
+                        notify(url, f'Snowflake monitor {target["name"]}: history persistence or alert delivery failed. '
+                               'Check the scheduled task and logs.')
+                    except RuntimeError as error:
+                        logging.error('%s', error)
                 failed = True
         return 1 if failed else 0
     finally:
         connection.close()
 
 
+def test_snowflake_only(settings):
+    failed = False
+    for target in settings['targets']:
+        monitor = SnowflakeMonitor({**target, 'production_timeouts': True}, {})
+        try:
+            metrics = monitor.collect_metrics()
+            status = collection_status(metrics)
+            logging.info('Snowflake target %s: %s', target['name'], status)
+            for key, value in metrics.get('live_validation', {}).items():
+                if key.endswith('_detail'):
+                    logging.warning('%s: %s', key, value)
+            failed |= status != 'SUCCESS'
+        except Exception as error:
+            logging.error('Snowflake target %s failed: %s', target['name'], monitor._error_message(error))
+            failed = True
+    return 1 if failed else 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', required=True, help='Path to production monitoring YAML')
+    parser.add_argument('--test-without-alerts', action='store_true',
+                        help='Test only: disable notifications for this run')
+    parser.add_argument('--skip-history', action='store_true',
+                        help='Test only: connect to Snowflake without writing SQL Server history')
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
+    if args.skip_history and not args.test_without_alerts:
+        parser.error('--skip-history requires --test-without-alerts')
+    url = None
+    if args.test_without_alerts:
+        logging.warning('TEST ONLY: notifications are disabled; this run is not production monitoring')
     try:
-        url = webhook_url()
+        if not args.test_without_alerts:
+            url = webhook_url()
     except ValueError as error:
         logging.error('%s', error)
         return 1
     try:
         settings = load_settings(args.config)
+        if args.skip_history:
+            logging.warning('TEST ONLY: SQL Server history is not checked or recorded')
+            return test_snowflake_only(settings)
         return run(settings, url)
     except Exception:
         logging.exception('Production monitoring task failed before completing collection')
-        try:
-            notify(url, 'Snowflake monitoring task failed before completing collection. Check the Windows task and logs.')
-        except RuntimeError as error:
-            logging.error('%s', error)
+        if url is not None:
+            try:
+                notify(url, 'Snowflake monitoring task failed before completing collection. Check the Windows task and logs.')
+            except RuntimeError as error:
+                logging.error('%s', error)
         return 1
 
 
