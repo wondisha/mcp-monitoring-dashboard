@@ -18,6 +18,7 @@ except ImportError:
     snowflake = None
 from datetime import datetime
 import json
+from pathlib import Path
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -976,7 +977,7 @@ def main():
     html = generate_html_dashboard(sql_metrics, sf_metrics)
     
     # Save HTML file
-    output_file = "monitoring_dashboard.html"
+    output_file = Path("monitoring_dashboard.html").resolve()
     with open(output_file, 'w', encoding='utf-8') as f:
         f.write(html)
     
@@ -986,7 +987,7 @@ def main():
     
     # Open in default browser
     import webbrowser
-    webbrowser.open(f'file:///{output_file}')
+    webbrowser.open(output_file.as_uri())
 
 if __name__ == "__main__":
     main()
