@@ -277,6 +277,46 @@ class SQLDiscoveryTests(unittest.TestCase):
 
 
 class PerformanceDiagnosticsTests(unittest.TestCase):
+    def test_snowflake_database_discovery_and_monitor_count(self):
+        cursor = MagicMock()
+        cursor.description = [('kind',), ('name',), ('is_current',)]
+        cursor.fetchall.return_value = [('STANDARD', '<SALES>', 'Y'),
+                                        ('IMPORTED DATABASE', 'REPORTING', 'N')]
+        metrics = {'name': 'SF', 'type': 'snowflake', 'status': 'SUCCESS'}
+        monitor = dashboard.SnowflakeMonitor({'name': 'SF', 'type': 'snowflake'}, {})
+        monitor._optional_show(cursor, metrics, 'snowflake_databases', 'SHOW DATABASES',
+                               ('name', 'kind', 'is_current'))
+        monitor._validation(metrics, True)
+        cursor.execute.assert_called_once_with('SHOW DATABASES')
+        self.assertEqual(metrics['live_validation']['snowflake_databases'], 'SUCCESS')
+        self.assertEqual(metrics['snowflake_databases']['rows'][1]['kind'], 'IMPORTED DATABASE')
+        html = dashboard.generate_html_dashboard([{'name': 'Dev', 'databases': [metrics]}], {})
+        self.assertIn('Dev Environment (1 monitor)', html)
+        self.assertIn('Visible Snowflake databases</span>', html)
+        self.assertIn('Snowflake databases visible to this role', html)
+        self.assertIn('&lt;SALES&gt;', html)
+        self.assertNotIn('<SALES>', html)
+        self.assertIn('REPORTING', html)
+
+    def test_database_discovery_failure_and_empty_list_are_distinct(self):
+        cursor = MagicMock()
+        cursor.execute.side_effect = RuntimeError('SHOW DATABASES denied')
+        metrics = {'name': 'SF', 'type': 'snowflake', 'status': 'SUCCESS'}
+        monitor = dashboard.SnowflakeMonitor({'name': 'SF', 'type': 'snowflake'}, {})
+        monitor._optional_show(cursor, metrics, 'snowflake_databases', 'SHOW DATABASES',
+                               ('name', 'kind', 'is_current'))
+        monitor._validation(metrics, True)
+        self.assertEqual(metrics['live_validation']['snowflake_databases'], 'NOT_AVAILABLE')
+        html = dashboard.generate_html_dashboard([{'name': 'Dev', 'databases': [metrics]}], {})
+        self.assertIn('Snowflake database discovery: NOT_AVAILABLE', html)
+        self.assertIn('SHOW DATABASES denied', html)
+        self.assertIn('Database discovery unavailable', html)
+        self.assertIn('Visible Snowflake databases</span>', html)
+        self.assertIn('Not available</span>', html)
+        metrics['snowflake_databases'] = {'status': 'SUCCESS', 'rows': []}
+        self.assertIn('No databases were visible to the current role.',
+                      dashboard.render_snowflake_databases(metrics))
+
     def test_daily_query_aggregation_weights_cache_and_excludes_missing_samples(self):
         cursor = MagicMock()
         cursor.fetchall.return_value = []
@@ -587,6 +627,8 @@ class PerformanceDiagnosticsTests(unittest.TestCase):
         self.assertEqual(result['live_validation']['warehouse_metadata'], 'SUCCESS')
         self.assertEqual(result['live_validation']['clustering'], 'SUCCESS')
         self.assertTrue(any(call.args[0] == 'SHOW WAREHOUSES'
+                            for call in cursor.execute.call_args_list))
+        self.assertTrue(any(call.args[0] == 'SHOW DATABASES'
                             for call in cursor.execute.call_args_list))
         self.assertEqual(result['warehouses'][0]['size'], 'MEDIUM')
         self.assertEqual(result['warehouses'][0]['max_cluster_count'], 3)
