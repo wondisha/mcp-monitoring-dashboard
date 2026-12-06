@@ -92,6 +92,7 @@ class DatabaseMonitor:
                                ('table_storage', 'table_storage'),
                                ('replication_history', 'replication_history'),
                                ('cache_analysis', 'cache_analysis'),
+                               ('snowflake_databases', 'snowflake_databases'),
                                ('compute_pools', 'compute_pools'),
                                ('snowpark_services', 'snowpark_services'),
                                ('warehouse_daily_queries', 'warehouse_daily_queries'),
@@ -768,6 +769,8 @@ class SnowflakeMonitor(DatabaseMonitor):
 
             self._collect_extended_diagnostics(cursor, metrics)
             self._collect_warehouse_daily(cursor, metrics)
+            self._optional_show(cursor, metrics, 'snowflake_databases', 'SHOW DATABASES',
+                                ('name', 'kind', 'is_current'))
             
             metrics['status'] = 'SUCCESS'
             
@@ -1391,6 +1394,8 @@ def performance_findings(db, thresholds):
                  'Check access to REPLICATION_GROUP_REFRESH_HISTORY in the secondary account.'),
                 ('cache_analysis', 'Cache analysis',
                  'Check access to QUERY_HISTORY and the reported error.'),
+                ('snowflake_databases', 'Snowflake database discovery',
+                 'Check the SHOW DATABASES error and the current role’s database visibility.'),
                 ('warehouse_daily_queries', 'Daily warehouse query history',
                  'Check access to QUERY_HISTORY and the reported error.'),
                 ('warehouse_daily_load', 'Daily warehouse load history',
@@ -1646,6 +1651,8 @@ def validation_check_labels(db_type):
             'warehouse_metadata_detail': 'Warehouse sizing and cluster configuration detail',
             'clustering': 'Table clustering',
             'clustering_detail': 'Table clustering detail',
+            'snowflake_databases': 'Snowflake database discovery',
+            'snowflake_databases_detail': 'Snowflake database discovery detail',
         }
     return {}
 
@@ -1668,6 +1675,24 @@ def render_warehouse_configuration(db):
                    + '</p>' + content)
     return ('<section class="detail-section"><h3>Warehouse sizing and cluster configuration</h3>'
             f'<p class="section-note">{escape(note)}</p>{content}</section>')
+
+
+def render_snowflake_databases(db):
+    result = db.get('snowflake_databases', {})
+    if result.get('status') == 'SUCCESS':
+        rows = result.get('rows', [])
+        if rows:
+            content = render_detail_value(rows)
+        else:
+            content = '<p class="detail-empty">No databases were visible to the current role.</p>'
+    else:
+        reason = result.get('reason') or 'The database discovery check was not completed.'
+        content = f'<p class="detail-empty">Database discovery unavailable: {escape(str(reason))}</p>'
+    return ('<section class="detail-section"><h3>Snowflake databases visible to this role</h3>'
+            '<p class="section-note">Discovered with SHOW DATABASES. Visibility depends on the active role; '
+            'this list does not imply access to all data or include all account databases. '
+            'Warehouse metrics remain account-wide, and table clustering uses the current database.</p>'
+            f'{content}</section>')
 
 
 def generate_html_dashboard(all_metrics, config, *, setup_html='', setup_script=''):
@@ -1800,7 +1825,7 @@ def generate_html_dashboard(all_metrics, config, *, setup_html='', setup_script=
         
         html += f"""
         <div class="env-section">
-            <div class="env-title">🌍 {env_name} Environment ({len(databases)} databases)</div>
+            <div class="env-title">🌍 {env_name} Environment ({len(databases)} monitor{'s' if len(databases) != 1 else ''})</div>
             <div class="db-grid">
 """
         
@@ -1855,7 +1880,14 @@ def generate_html_dashboard(all_metrics, config, *, setup_html='', setup_script=
                 
                 # Snowflake metrics
                 elif db_type == 'snowflake':
+                    discovery = db.get('snowflake_databases', {})
+                    database_count = (str(len(discovery.get('rows', [])))
+                                      if discovery.get('status') == 'SUCCESS' else 'Not available')
                     html += f"""
+                    <div class="metric">
+                        <span class="metric-label">Visible Snowflake databases</span>
+                        <span class="metric-value">{database_count}</span>
+                    </div>
                     <div class="metric">
                         <span class="metric-label">Active Queries</span>
                         <span class="metric-value">{db.get('queries', {}).get('active', 0)}</span>
@@ -2040,6 +2072,7 @@ def generate_html_dashboard(all_metrics, config, *, setup_html='', setup_script=
                     f'{graph_content}</section>'
                 )
                 if db_type == 'snowflake' and status == 'SUCCESS':
+                    detail_sections.append(render_snowflake_databases(db))
                     detail_sections.append(render_warehouse_configuration(db))
                 if status == 'SUCCESS':
                     content = (render_findings(ordered_findings) if findings else
@@ -2115,6 +2148,8 @@ def generate_html_dashboard(all_metrics, config, *, setup_html='', setup_script=
                 )
             for key, value in db.items():
                 if key in ('name', 'type', 'status'):
+                    continue
+                if db_type == 'snowflake' and key == 'snowflake_databases' and status == 'SUCCESS':
                     continue
                 label = str(key).replace('_', ' ').title()
                 if db_type == 'snowflake' and key == 'clustering':

@@ -106,6 +106,17 @@ Select a database card to view its collected details. An empty category means no
 results were collected for that type; configure a target and rerun the monitor to
 add it. Reopening or reloading the HTML alone does not collect new metrics.
 
+The environment heading counts monitor cards, not the databases contained in a
+Snowflake account. A Snowflake card displays the count and names of databases
+visible to the active role using `SHOW DATABASES`; select the card to see the
+list, database kind and current-database indicator. The list is limited by role
+visibility and does not guarantee access to the data. A failed discovery is
+reported as unavailable and makes validation partial, rather than reporting
+zero. Snowflake reports an error for more than 10,000 rows without pagination;
+the dashboard reports this error rather than showing a truncated count.
+Warehouse metrics remain account-wide and table clustering remains limited to
+the current database; the list is not per-database performance monitoring.
+
 ### Live validation and graphs
 
 Each database collection opens a fresh connection and runs the monitoring queries.
