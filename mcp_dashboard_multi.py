@@ -117,7 +117,7 @@ class SQLServerMonitor(DatabaseMonitor):
             'DRIVER={ODBC Driver 17 for SQL Server};'
             f"SERVER={quote(self.config['server'])};"
             f"DATABASE={quote(self.config['database'])};"
-            'APP={MCP Monitoring Dashboard};'
+            'APP={Database Monitoring Dashboard};'
         )
         if self.config.get('auth', 'windows') == 'windows':
             conn_str += 'Trusted_Connection=yes;'
@@ -168,7 +168,8 @@ class SQLServerMonitor(DatabaseMonitor):
                 FROM sys.dm_exec_sessions s
                 LEFT JOIN sys.dm_exec_requests r ON s.session_id = r.session_id
                 WHERE s.is_user_process = 1
-                  AND (s.program_name IS NULL OR s.program_name <> 'MCP Monitoring Dashboard')
+                  AND (s.program_name IS NULL OR s.program_name NOT IN
+                       ('Database Monitoring Dashboard', 'MCP Monitoring Dashboard'))
             """)
             row = cursor.fetchone()
             metrics['sessions'] = {
@@ -1704,7 +1705,7 @@ def generate_html_dashboard(all_metrics, config, *, setup_html='', setup_script=
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Multi-Environment Monitoring Dashboard</title>
+    <title>Database Monitoring Dashboard</title>
     <style>
         * {{ margin: 0; padding: 0; box-sizing: border-box; }}
         body {{ font-family: 'Segoe UI', system-ui, sans-serif; color: #17243b; background: #edf4ff; background-image: radial-gradient(circle at 90% 0%, #d7efff 0, transparent 35%), radial-gradient(circle at 0% 40%, #ece3ff 0, transparent 34%); padding: 28px 20px; }}
@@ -1798,7 +1799,7 @@ def generate_html_dashboard(all_metrics, config, *, setup_html='', setup_script=
     <div class="container">
         <div class="header">
             <div class="eyebrow">Operations / Overview</div>
-            <h1>Multi-Environment Database Monitoring Dashboard</h1>
+            <h1>Database Monitoring Dashboard</h1>
             <div class="timestamp">Last updated: {timestamp} · Open a monitor for graphs and diagnostics</div>
             <div class="filters">
                 <label for="database-type">Category</label>

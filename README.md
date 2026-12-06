@@ -1,6 +1,9 @@
-# MCP Monitoring Dashboard
+# Database Monitoring Dashboard
 
 A Python monitoring dashboard for SQL Server, Snowflake, PostgreSQL, and DNS endpoints across development, QA, and production environments. It generates a portable HTML report for scheduled, read-only monitoring jobs.
+
+This application is not an MCP server. Existing `mcp_dashboard_*.py` filenames
+are retained for compatibility with current installations and scripts.
 
 ## Supported targets
 
