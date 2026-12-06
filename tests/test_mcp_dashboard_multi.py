@@ -178,7 +178,7 @@ class SQLDiscoveryTests(unittest.TestCase):
         self.assertIn('DATABASE={a}};PWD=evil};', connection_string)
         self.assertIn('PWD={a}};secret};', connection_string)
         self.assertIn('Encrypt=yes;TrustServerCertificate=no;', connection_string)
-        self.assertIn('APP={MCP Monitoring Dashboard};', connection_string)
+        self.assertIn('APP={Database Monitoring Dashboard};', connection_string)
 
     def test_collection_uses_database_totals_and_closes_connection(self):
         self.cursor.fetchone.side_effect = [
@@ -193,7 +193,7 @@ class SQLDiscoveryTests(unittest.TestCase):
         self.assertEqual(result['live_validation']['query_store'], 'DISABLED')
         self.assertEqual(result['storage']['used_percent'], 50.0)
         self.assertIn('SUM(size', self.cursor.execute.call_args_list[1].args[0])
-        self.assertIn("s.program_name <> 'MCP Monitoring Dashboard'",
+        self.assertIn("('Database Monitoring Dashboard', 'MCP Monitoring Dashboard')",
                       self.cursor.execute.call_args_list[0].args[0])
         self.assertEqual(result['blocked_requests'][0]['blocking_session_id'], 14)
         self.assertIn('database_id = DB_ID()', self.cursor.execute.call_args_list[4].args[0])

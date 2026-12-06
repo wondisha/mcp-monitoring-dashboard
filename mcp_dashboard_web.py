@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 """
-MCP Database Monitoring - Web Dashboard
+Database Monitoring - Web Dashboard
 Generates an interactive HTML dashboard with charts and graphs
 """
 
@@ -364,7 +364,7 @@ def generate_html_dashboard(sql_metrics, sf_metrics):
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>MCP Database Monitoring Dashboard</title>
+    <title>Database Monitoring Dashboard</title>
     <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
     <style>
         * {{
@@ -610,7 +610,7 @@ def generate_html_dashboard(sql_metrics, sf_metrics):
 <body>
     <div class="container">
         <div class="header">
-            <h1>🖥️ MCP Database Monitoring Dashboard</h1>
+            <h1>🖥️ Database Monitoring Dashboard</h1>
             <div class="timestamp">Last Updated: {timestamp}</div>
         </div>
         
