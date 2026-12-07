@@ -299,6 +299,57 @@ outside the app's control.
 
 For scheduled execution, keep the working directory stable and ensure the service account can write the output file and log directory.
 
+### Lower-environment demo and production handoff
+
+The current lower-environment demo verifies that the configured Snowflake
+account can authenticate and collect monitoring metrics. One development run
+also wrote a `SUCCESS` snapshot to SQL Server `AdminDB`. The SQL history test
+used `TrustServerCertificate=yes` because the local SQL Server certificate is
+not trusted; this encrypts traffic but does **not** verify the server identity.
+Treat that run as a development-only smoke test, not production evidence.
+
+To demo Snowflake collection without writing SQL history or sending alerts:
+
+1. Pull the approved changes, activate the repository virtual environment, and
+   install dependencies using the setup steps above.
+2. Keep the Snowflake password in a local, Git-ignored `.env` file:
+
+   ```text
+   SNOWFLAKE_MONITOR_PASSWORD=<rotated development password>
+   ```
+
+   Never commit, email, screen-share, or paste this value. The local
+   `snowflake-production.yaml` must use
+   `password: "${SNOWFLAKE_MONITOR_PASSWORD}"`.
+3. Configure that YAML with the non-production Snowflake account, warehouse,
+   accessible database, and a dedicated monitoring role. Do not use
+   `ACCOUNTADMIN` beyond a temporary, supervised smoke test.
+4. Run from PowerShell in the repository directory with `(.venv)` active:
+
+   ```powershell
+   python snowflake_production_monitor.py --config "$env:LOCALAPPDATA\DatabaseMonitoring\snowflake-production.yaml" --test-without-alerts --skip-history
+   ```
+
+   A `Snowflake target <name>: SUCCESS` line confirms collection for that run.
+   `PARTIAL` or `ERROR` returns a nonzero exit code; review redacted check
+   details and correct access/configuration. This command neither connects to
+   SQL Server nor persists history nor sends alerts.
+5. To demonstrate SQL history, connect with the normal collector only after
+   SQL certificate verification succeeds. The existing development history
+   snapshot was written using a temporary certificate-verification bypass and
+   proves neither trusted TLS nor production readiness. Do not add that bypass
+   to the collector or use it for production.
+
+**Production handoff — still outstanding:** configure a trusted SQL Server TLS
+certificate matching the server name and confirm verified connectivity; replace
+`ACCOUNTADMIN` with a least-privilege Snowflake role; obtain an organization-
+approved alert service (Teams workflow or supported email relay); run the
+scheduled task under a dedicated Windows service account with centrally
+managed secrets; and test failure, recovery, alert delivery, backups, history
+retention, and stale-task monitoring end to end. Personal Teams webhooks were
+unavailable, SMTP has not been configured, and no alert delivery has been
+validated. Do not schedule the no-alert test command as production monitoring.
+
 ### Snowflake production collection (Windows, SQL Server and Teams)
 
 The separate `snowflake_production_monitor.py` is an initial scheduled-collection
