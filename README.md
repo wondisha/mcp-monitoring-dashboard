@@ -350,6 +350,25 @@ retention, and stale-task monitoring end to end. Personal Teams webhooks were
 unavailable, SMTP has not been configured, and no alert delivery has been
 validated. Do not schedule the no-alert test command as production monitoring.
 
+To create a shareable, credential-free demo ZIP from the latest merged `main`,
+pull the branch first, then run this in PowerShell from the repository directory:
+
+```powershell
+git switch main
+git pull --ff-only origin main
+.\build_demo_package.ps1
+```
+
+The script requires local `main` to match `origin/main`, packages an explicit
+allowlist of source, tests and setup documentation, and writes a commit-named
+ZIP plus SHA-256 file under `dist`. The output directory is Git-ignored. The
+package includes only `.env.example`, never the local `.env`, YAML files outside
+the allowlist, or uncommitted changes. Share the ZIP and checksum only through
+an organization-approved channel. The included sample configurations contain
+environment identifiers and must be reviewed and customized before use or
+distribution. This is a demo source bundle, not a signed installer or a
+production release.
+
 ### Snowflake production collection (Windows, SQL Server and Teams)
 
 The separate `snowflake_production_monitor.py` is an initial scheduled-collection

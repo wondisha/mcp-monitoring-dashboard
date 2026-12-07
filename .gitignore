@@ -45,6 +45,7 @@ monitoring_logs/
 # Dashboard output
 monitoring_dashboard.html
 test_monitoring_dashboard.html
+dist/
 
 # Environment variables
 .env
